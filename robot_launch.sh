@@ -25,12 +25,18 @@ if [ "$DRY_RUN" != "0" ]; then
     DRY_RUN_FLAG=(--dry_run)
 fi
 
-# -cc corrects the anamorphic capture (fx/fy = 1.19) so the policy input is not
-# horizontally stretched; the aspect is read from the fisheye json. Drop both flags to
-# fall back to the upstream image path.
+# Match the training encoder's current behavior by default. Set to 0 for deterministic
+# inference (camera crop and masks remain enabled).
+#   INFERENCE_AUGMENTATION=0 ./robot_launch.sh
+export INFERENCE_AUGMENTATION="${INFERENCE_AUGMENTATION:-1}"
+
+# Set this to the directory containing the two masks used by build_dataset.py.
+MASK_DIR="${MASK_DIR:-$HERE/config/masks}"
+
+# -cc selects the policy's deterministic crop and custom masks.
 "$PY" "$HERE/eval_real_local.py" \
     --robot_config "$HERE/eval_robots_config.yaml" \
     -i "$HERE/policies/chili_place_plate.ckpt" \
     -o "$HERE/data/eval_chili_place_plate" \
-    -cc --camera_intrinsics "$HERE/config/gopro_intrinsics_fisheye.json" \
+    -cc --mask_dir "$MASK_DIR" \
     "${DRY_RUN_FLAG[@]}"

@@ -39,6 +39,7 @@ if UMI_ROOT not in sys.path:
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+DEFAULT_MASK_DIR = os.path.join(HERE, 'config', 'masks')
 
 import av
 import click
@@ -58,7 +59,6 @@ from diffusion_policy.common.cv2_util import (
 from umi.common.cv_util import (
     parse_fisheye_intrinsics,
     FisheyeRectConverter,
-    draw_predefined_mask
 )
 from diffusion_policy.common.pytorch_util import dict_apply
 from diffusion_policy.workspace.base_workspace import BaseWorkspace
@@ -121,6 +121,15 @@ DEFAULT_PLACE_POSE2 = np.array([[0.024688686710721216, -0.5158646137714775, 0.18
 # ---------------------------------------------------------------------------------
 UMI_GRIPPER_MAX_WIDTH_MM = 80.0   # matches OPEN_MM in test_gripper.py
 UMI_GRIPPER_BINARY = os.environ.get('UMI_GRIPPER_BINARY', '0') == '1'
+
+
+def get_inference_augmentation(cli_value):
+    if cli_value is not None:
+        return cli_value
+    value = os.environ.get('INFERENCE_AUGMENTATION', '1')
+    if value not in {'0', '1'}:
+        raise ValueError('INFERENCE_AUGMENTATION must be 0 or 1')
+    return value == '1'
 
 # Bounds on what we COMMAND, to keep the jaws off both mechanical stops.
 #
@@ -266,36 +275,6 @@ def preflight_check_tcp(robots_config, tol_pos=0.002, tol_rot=0.01):
               f'(config {expected[2]:.4f}, diff {d_pos * 1000:.2f} mm)')
 
 
-# Config keys the training codebase had that this checkout does not. Only keys that
-# are training-time augmentation -- no modules, no weights -- belong here; anything
-# architectural must fail loudly instead, which is what preflight_check_policy_cfg does
-# with whatever is left.
-#
-# add_gaussian_blur (0.3 in chili_place_plate.ckpt): verified by building the model
-# with it removed, giving 0 missing params, 0 shape mismatches and 30 extra keys that
-# are all normalizer.params_dict.* (which load_payload populates). load_payload then
-# succeeds and predict_action returns the expected (16, 10). It only ever perturbed
-# training images, so dropping it does not change the learned function.
-DROPPABLE_CFG_KEYS = {
-    'policy.obs_encoder': {'add_gaussian_blur'},
-}
-
-
-def strip_incompatible_cfg_keys(cfg):
-    """Remove known training-only keys this checkout's classes cannot accept."""
-    OmegaConf.set_struct(cfg, False)
-    for node_key, keys in DROPPABLE_CFG_KEYS.items():
-        node = OmegaConf.select(cfg, node_key)
-        if node is None:
-            continue
-        for k in sorted(keys):
-            if k in node:
-                value = node.pop(k)
-                print(f'[preflight] dropped {node_key}.{k} = {value} '
-                      '(training-time augmentation, absent from this checkout)')
-    return cfg
-
-
 def preflight_check_policy_cfg(cfg):
     """Catch checkpoint/code mismatches before any hardware is brought up.
 
@@ -363,62 +342,42 @@ def filter_obs_dict(obs_dict_np, shape_meta):
     return {k: v for k, v in obs_dict_np.items() if k in wanted}
 
 
-class CenterCropConverter:
-    """Center-crop to a region that is square in the world, then resize to the policy input.
+class PolicyImageConverter:
+    """Apply the policy's crop, resize, and masks."""
 
-    BimanualUmiEnv's default path calls get_image_transform(1920x1080 -> 224x224), which
-    scales to 399x224 and center-crops. That preserves *pixel* aspect, which is only the
-    right thing when pixels are square.
-
-    This capture is anamorphic: the fisheye calibration puts fx/fy at ~1.19, so a square
-    patch of the world covers ~1.19x more pixels horizontally than vertically. Squaring a
-    square pixel region therefore hands the policy a horizontally stretched image. Here
-    the crop is made pixel_aspect times wider than it is tall, so squaring it during the
-    resize removes the stretch.
-
-    Plugged in via the env's fisheye_converter hook, which wants .forward(img) -> BGR at
-    the policy resolution. That branch skips the gripper mask the default path applies,
-    so it is reapplied here to keep the two paths comparable.
-    """
-
-    def __init__(self, out_size, pixel_aspect=1.0, mirror=False, gripper_mask=True):
+    def __init__(self, out_size, mask_dir, gripper_mask=True):
         self.out_size = tuple(out_size)
-        self.pixel_aspect = pixel_aspect
-        self.mirror = mirror
         self.gripper_mask = gripper_mask
-        # geometry depends on the incoming frame, which the env owns; resolve on the
-        # first call rather than hardcoding a capture resolution here
-        self._geom = None
+        mask_dir = pathlib.Path(mask_dir)
+        self.valid_mask = cv2.imread(
+            str(mask_dir / 'valid_area.png'), cv2.IMREAD_GRAYSCALE)
+        self.gripper_seg_mask = cv2.imread(
+            str(mask_dir / 'gripper_seg_mask.png'), cv2.IMREAD_GRAYSCALE)
+        if self.valid_mask is None or self.gripper_seg_mask is None:
+            raise FileNotFoundError(
+                f'{mask_dir} must contain valid_area.png and gripper_seg_mask.png')
+        if self.valid_mask.shape != (720, 960):
+            raise ValueError(f'expected 960x720 masks, got {self.valid_mask.shape[::-1]}')
+        if self.gripper_seg_mask.shape != self.valid_mask.shape:
+            raise ValueError('valid-area and gripper masks have different shapes')
 
-    def _resolve(self, ih, iw):
-        ow, oh = self.out_size
-        # world-square crop: (cw / pixel_aspect) / ch == ow / oh
-        ch = float(ih)
-        cw = ch * self.pixel_aspect * (ow / oh)
-        if cw > iw:  # too wide to fit, clamp on width instead
-            cw = float(iw)
-            ch = cw / (self.pixel_aspect * (ow / oh))
-        cw, ch = int(round(cw)), int(round(ch))
-        self._geom = (cw, ch, (iw - cw) // 2, (ih - ch) // 2)
-        print(f'  center crop: {iw}x{ih} -> crop {cw}x{ch} at '
-              f'({self._geom[2]},{self._geom[3]}) -> {ow}x{oh}')
-
-    def __repr__(self):
-        return (f'CenterCropConverter(out={self.out_size[0]}x{self.out_size[1]}, '
-                f'pixel_aspect={self.pixel_aspect:.4f}, mirror={self.mirror})')
+        mask_tf = get_image_transform(
+            input_res=(960, 720), output_res=self.out_size, is_mask=True)
+        self.valid_mask = mask_tf(self.valid_mask)
+        self.gripper_seg_mask = mask_tf(self.gripper_seg_mask)
+        self.image_tf = None
+        self.input_res = None
 
     def forward(self, img):
-        if self._geom is None:
-            self._resolve(img.shape[0], img.shape[1])
-        cw, ch, x0, y0 = self._geom
-        crop = img[y0:y0 + ch, x0:x0 + cw]
-        out = cv2.resize(crop, self.out_size, interpolation=cv2.INTER_AREA)
-        out = np.ascontiguousarray(out)
+        input_res = (img.shape[1], img.shape[0])
+        if input_res != self.input_res:
+            self.input_res = input_res
+            self.image_tf = get_image_transform(
+                input_res=input_res, output_res=self.out_size, bgr_to_rgb=False)
+        out = np.ascontiguousarray(self.image_tf(img))
         if self.gripper_mask:
-            # black is symmetric under the env's later BGR->RGB flip, so applying it
-            # here matches what the default path draws after its own conversion
-            out = draw_predefined_mask(out, color=(0, 0, 0), mirror=self.mirror,
-                                       gripper=True, finger=False, use_aa=True)
+            out[self.gripper_seg_mask > 0] = 255
+        out[self.valid_mask == 0] = 0
         return out
 
 
@@ -438,7 +397,7 @@ def show_policy_input(obs_dict_np, scale=2, window='policy input'):
     """Display exactly the camera tensor being handed to the policy.
 
     obs_dict_np['camera0_rgb'] is what predict_action() consumes, after the env's
-    CenterCropConverter (crop + resize + gripper mask) and after get_real_umi_obs_dict
+    PolicyImageConverter (crop + resize + masks) and after get_real_umi_obs_dict
     converted it to TCHW float RGB in 0..1. Undoing only the tensor packing -- not the
     crop or the mask -- shows what the network actually sees, including its 2-step
     history side by side, oldest on the left.
@@ -613,11 +572,8 @@ def solve_sphere_collision(ee_poses, robots_config):
 @click.option('-ci', '--camera_intrinsics', type=str, default=None)
 @click.option('--mirror_swap', is_flag=True, default=False)
 @click.option('-cc', '--center_crop', is_flag=True, default=False,
-              help='Center-crop a world-square region so the policy input is not '
-                   'anamorphically stretched. Ignored if --sim_fov is set.')
-@click.option('--pixel_aspect', type=float, default=None,
-              help='fx/fy of the capture. Defaults to aspect_ratio read from '
-                   '--camera_intrinsics. Only used with --center_crop.')
+              help='Apply the policy center-crop, resize, and masks. Ignored if '
+                   '--sim_fov is set.')
 @click.option('--cpu_video', is_flag=True, default=False,
               help='Record with the CPU h264 encoder instead of hevc_nvenc. Use when '
                    'nvenc fails to initialise CUDA in the forked recorder process.')
@@ -629,9 +585,14 @@ def solve_sphere_collision(ee_poses, robots_config):
                    'each inference WOULD have sent, so an out-of-distribution policy '
                    'can be inspected with zero motion.')
 @click.option('--no_gripper_mask', is_flag=True, default=False,
-              help='Skip the canonical gripper mask under --center_crop. That polygon '
-                   'is drawn in 224x224 canonical coords calibrated for the default '
-                   'crop, so a different crop can misalign it.')
+              help='Skip the white gripper mask. The black valid-area mask remains.')
+@click.option('--mask_dir',
+              default=lambda: os.environ.get('MASK_DIR', DEFAULT_MASK_DIR),
+              help='Directory containing valid_area.png and gripper_seg_mask.png.')
+@click.option('--inference-augmentation/--no-inference-augmentation',
+              default=None,
+              help='Enable or disable random crop, ColorJitter, and Gaussian noise at '
+                   'inference. CLI overrides INFERENCE_AUGMENTATION; default is on.')
 def main(input, output, robot_config,
     match_dataset, match_episode, match_camera,
     camera_reorder,
@@ -639,13 +600,14 @@ def main(input, output, robot_config,
     steps_per_inference, max_duration,
     frequency, command_latency,
     no_mirror, sim_fov, camera_intrinsics, mirror_swap,
-    center_crop, pixel_aspect, no_gripper_mask, dry_run, cpu_video,
-    show_policy_img):
+    center_crop, no_gripper_mask, mask_dir, dry_run, cpu_video,
+    show_policy_img, inference_augmentation):
     # Upstream leaves this at 1, which with use_meters=False means the teleop path
     # would clip width commands to 1 mm -- effectively always shut. Units here are the
     # driver's millimetres, so this gripper's full travel is 80.
     max_gripper_width = UMI_GRIPPER_MAX_WIDTH_MM
     gripper_speed = UMI_GRIPPER_SPEED_MM_S   # mm/s, see constant above
+    inference_augmentation = get_inference_augmentation(inference_augmentation)
     t0 = time.time()
 
     # Resolve everything the user passed before chdir, then run from the upstream
@@ -675,6 +637,7 @@ def main(input, output, robot_config,
         ckpt_path = os.path.join(ckpt_path, 'checkpoints', 'latest.ckpt')
     payload = torch.load(open(ckpt_path, 'rb'), map_location='cpu', pickle_module=dill)
     cfg = payload['cfg']
+    cfg.policy.obs_encoder._target_ = 'inference_obs_encoder.TimmObsEncoder'
     print("model_name:", cfg.policy.obs_encoder.model_name)
 
     # This file only handles the gripper_closed flavour of shape_meta. A checkpoint
@@ -713,29 +676,12 @@ def main(input, output, robot_config,
             out_fov=sim_fov
         )
     elif center_crop:
-        # pixel_aspect is fx/fy. parse_fisheye_intrinsics drops aspect_ratio (it builds
-        # K with one focal length on both axes), so read it from the json directly.
-        aspect = pixel_aspect
-        if aspect is None:
-            assert camera_intrinsics is not None, (
-                '--center_crop needs --pixel_aspect, or --camera_intrinsics to read '
-                'aspect_ratio from')
-            intr_json = json.load(open(camera_intrinsics, 'r'))
-            assert intr_json['intrinsic_type'] == 'FISHEYE', (
-                'aspect_ratio is only stored in FISHEYE intrinsics; pass '
-                '--pixel_aspect explicitly for a PINHOLE calibration')
-            # calibrate_camera.py stores aspect_ratio = fy/fx alongside
-            # focal_length = fx, so invert it to get the fx/fy this needs.
-            aspect_ratio = float(intr_json['intrinsics'].get('aspect_ratio', 1.0))
-            assert aspect_ratio > 0, f'bad aspect_ratio {aspect_ratio}'
-            aspect = 1.0 / aspect_ratio
-        fisheye_converter = CenterCropConverter(
+        fisheye_converter = PolicyImageConverter(
             out_size=obs_res,
-            pixel_aspect=aspect,
-            mirror=no_mirror,
+            mask_dir=mask_dir,
             gripper_mask=not no_gripper_mask,
         )
-        print('center crop:', fisheye_converter)
+        print('policy image preprocessing: crop, resize, white gripper, black invalid area')
 
     if cpu_video:
         # bimanual_umi_env.py:161 hardcodes VideoRecorder.create_hevc_nvenc. nvenc needs
@@ -755,7 +701,6 @@ def main(input, output, robot_config,
     # Preflight, before anything is powered up or connected. Both of these failed the
     # hard way on 2026-08-09: a TCP mismatch lunged the arm at startup, and a
     # checkpoint/code mismatch then crashed the run with the hardware already live.
-    strip_incompatible_cfg_keys(cfg)
     preflight_check_policy_cfg(cfg)
     preflight_check_tcp(robots_config)
 
@@ -827,6 +772,9 @@ def main(input, output, robot_config,
             if cfg.training.use_ema:
                 policy = workspace.ema_model
             policy.num_inference_steps = 16 # DDIM inference iterations
+            policy.obs_encoder.inference_augmentation = inference_augmentation
+            print('inference augmentation:',
+                  'enabled' if inference_augmentation else 'disabled')
             obs_pose_rep = cfg.task.pose_repr.obs_pose_repr
             action_pose_repr = cfg.task.pose_repr.action_pose_repr
             print('obs_pose_rep', obs_pose_rep)
