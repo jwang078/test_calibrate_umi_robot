@@ -23,14 +23,21 @@ Press "S" to stop evaluation and gain control back.
 # %%
 import os
 import sys
+import types
+import glob
+import importlib
+import math
 import pathlib
 import time
 from multiprocessing.managers import SharedMemoryManager
 
 # Import umi/diffusion_policy from the upstream checkout without modifying anything in
 # it - every change for this policy lives in this file. Override with UMI_ROOT=...
+# Harry's training repo: the checkpoint was trained against this tree, so its
+# cv2_util (get_image_transform(is_mask=...)) and timm_obs_encoder are the ones the
+# policy's preprocessing expects. Override with UMI_ROOT=... to run against another.
 UMI_ROOT = os.environ.get(
-    'UMI_ROOT', '/home/amiga-bak/johnkim/demo_universal_manipulation_interface')
+    'UMI_ROOT', '/home/amiga-bak/jennyw2/universal_manipulation_interface')
 if UMI_ROOT not in sys.path:
     sys.path.insert(0, UMI_ROOT)
 
@@ -41,13 +48,19 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 DEFAULT_MASK_DIR = os.path.join(HERE, 'config', 'masks')
 
+# NOTE: numpy MUST be imported before cv2. If cv2 initializes its thread pool first,
+# the forked UvcCamera child can deadlock before it ever sets ready_event, and
+# camera.start_wait() then hangs forever with a black visualizer window and no
+# "Waiting for camera" line. Same bug previously fixed in intrinsics.py/extrinsics.py;
+# the headless camera repro only worked because it imported numpy first. Do not reorder.
+import numpy as np
+
 import av
 import click
 import cv2
 import yaml
 import dill
 import hydra
-import numpy as np
 import scipy.spatial.transform as st
 import torch
 from omegaconf import OmegaConf
@@ -75,9 +88,59 @@ from umi.common.precise_sleep import precise_wait
 # at import time, so the swap has to happen on the module object BEFORE that import
 # below -- rebinding afterwards would leave bimanual_umi_env holding the upstream class.
 # ---------------------------------------------------------------------------------
-import umi.real_world.gripper_controller as _upstream_gripper_controller
+import debug_video
 from local_gripper_controller import GripperController as _LocalGripperController
-_upstream_gripper_controller.GripperController = _LocalGripperController
+
+
+class _UmiGripperController(_LocalGripperController):
+    """The UMI gripper (gripper_driver.py, Dynamixel over /dev/ttyUSB0), in millimetres.
+
+    Harry's rig used a WSG, so his bimanual_umi_env builds the gripper with
+    use_meters=True and the controller scales m<->mm around it. This is the UMI gripper
+    instead, whose driver speaks millimetres, and every width in this file -- bounds,
+    binary endpoints, task configs -- is in millimetres to match. Forcing
+    use_meters=False keeps the controller out of the way rather than converting twice.
+    """
+
+    def __init__(self, *args, use_meters=True, **kwargs):
+        super().__init__(*args, use_meters=False, **kwargs)
+
+
+# Harry's repo calls it wsg_controller.WSGController; John's checkout calls it
+# gripper_controller.GripperController and points at the pruner driver. Replace
+# whichever this UMI_ROOT provides, so either tree gets the UMI gripper.
+_patched_gripper = []
+for _mod_name, _attr in (('umi.real_world.wsg_controller', 'WSGController'),
+                         ('umi.real_world.gripper_controller', 'GripperController')):
+    try:
+        _mod = importlib.import_module(_mod_name)
+    except ImportError:
+        continue
+    setattr(_mod, _attr, _UmiGripperController)
+    _patched_gripper.append(f'{_mod_name}.{_attr}')
+assert _patched_gripper, (
+    'no gripper controller module found under UMI_ROOT; expected '
+    'umi.real_world.wsg_controller or umi.real_world.gripper_controller')
+
+
+# His bimanual_umi_env imports FrankaInterpolationController at module scope, which
+# needs zerorpc. That is not installed and not needed here -- this rig is a UR5 driven
+# through RTDEInterpolationController. Register a stub so the import resolves without
+# adding a dependency; constructing it would raise rather than silently misbehave.
+try:
+    importlib.import_module('umi.real_world.franka_interpolation_controller')
+except ImportError:
+    _franka_stub = types.ModuleType('umi.real_world.franka_interpolation_controller')
+
+    class _FrankaUnavailable:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError(
+                'FrankaInterpolationController is stubbed out: zerorpc is not '
+                'installed. This configuration drives a UR5, so nothing should be '
+                'constructing it.')
+
+    _franka_stub.FrankaInterpolationController = _FrankaUnavailable
+    sys.modules['umi.real_world.franka_interpolation_controller'] = _franka_stub
 
 from umi.real_world.bimanual_umi_env import BimanualUmiEnv
 from umi.real_world.keystroke_counter import (
@@ -120,7 +183,30 @@ DEFAULT_PLACE_POSE2 = np.array([[0.024688686710721216, -0.5158646137714775, 0.18
 # intermediate widths. Set UMI_GRIPPER_BINARY=1 to threshold instead.
 # ---------------------------------------------------------------------------------
 UMI_GRIPPER_MAX_WIDTH_MM = 80.0   # matches OPEN_MM in test_gripper.py
-UMI_GRIPPER_BINARY = os.environ.get('UMI_GRIPPER_BINARY', '0') == '1'
+# None -> detected from the checkpoint's normalizer stats (detect_gripper_binary).
+# UMI_GRIPPER_BINARY=0/1 forces it.
+_env_binary = os.environ.get('UMI_GRIPPER_BINARY')
+UMI_GRIPPER_BINARY = None if _env_binary is None else (_env_binary == '1')
+
+# Thresholds for the two directions. They are NOT the same quantity:
+#  - OBS: turning a measured width into the flag. 0.5 is the geometric midpoint of the
+#    jaw range and is what "half open" means physically.
+#  - ACTION: turning the policy's output into open/close. A partially trained model can
+#    sit well below 0.5 even when it means to close, so this is worth tuning; Harry ran
+#    ~0.15-0.2 rather than 0.5.
+UMI_GRIPPER_OBS_THRESHOLD = float(os.environ.get('UMI_GRIPPER_OBS_THRESHOLD', '0.5'))
+UMI_GRIPPER_ACTION_THRESHOLD = float(
+    os.environ.get('UMI_GRIPPER_ACTION_THRESHOLD', '0.5'))
+
+# gripper_driver.py:73 subtracts this from every commanded width, so commanded W puts
+# the jaws at W - offset. Used only to report jaw widths alongside commands.
+UMI_GRIPPER_OFFSET_MM = 5.0
+
+# Task-specific binary endpoints in COMMANDED mm. A binary policy only asks for
+# open/closed, so what those mean physically depends on the object, not the policy:
+# closing to 3 mm on a 75 mm can just stalls the motor. None -> use the bounds.
+UMI_GRIPPER_OPEN_MM = None
+UMI_GRIPPER_CLOSE_MM = None
 
 
 def get_inference_augmentation(cli_value):
@@ -166,7 +252,7 @@ def gripper_width_to_closed(width_mm):
     closed = 1.0 - np.asarray(width_mm, dtype=np.float64) / UMI_GRIPPER_MAX_WIDTH_MM
     closed = np.clip(closed, 0.0, 1.0)
     if UMI_GRIPPER_BINARY:
-        closed = (closed > 0.5).astype(np.float64)
+        closed = (closed > UMI_GRIPPER_OBS_THRESHOLD).astype(np.float64)
     return closed
 
 
@@ -179,7 +265,14 @@ def gripper_closed_to_width(closed):
     """
     closed = np.clip(np.asarray(closed, dtype=np.float64), 0.0, 1.0)
     if UMI_GRIPPER_BINARY:
-        closed = (closed > 0.5).astype(np.float64)
+        closed = (closed > UMI_GRIPPER_ACTION_THRESHOLD).astype(np.float64)
+        if UMI_GRIPPER_OPEN_MM is not None or UMI_GRIPPER_CLOSE_MM is not None:
+            open_mm = (UMI_GRIPPER_OPEN_MM if UMI_GRIPPER_OPEN_MM is not None
+                       else UMI_GRIPPER_CMD_MAX_MM)
+            close_mm = (UMI_GRIPPER_CLOSE_MM if UMI_GRIPPER_CLOSE_MM is not None
+                        else UMI_GRIPPER_CMD_MIN_MM)
+            width = np.where(closed > 0.5, close_mm, open_mm)
+            return np.clip(width, UMI_GRIPPER_CMD_MIN_MM, UMI_GRIPPER_CMD_MAX_MM)
     width = (1.0 - closed) * UMI_GRIPPER_MAX_WIDTH_MM
     return np.clip(width, UMI_GRIPPER_CMD_MIN_MM, UMI_GRIPPER_CMD_MAX_MM)
 
@@ -273,6 +366,161 @@ def preflight_check_tcp(robots_config, tol_pos=0.002, tol_rot=0.01):
 
         print(f'[preflight] robot{i} TCP verified: z={actual[2]:.4f} m '
               f'(config {expected[2]:.4f}, diff {d_pos * 1000:.2f} mm)')
+
+
+def load_task_config(path):
+    """Read a tasks/*.yaml and return its gripper settings.
+
+    Per-task hyperparameters live in files rather than in the launch command so the
+    number that made a given object hold is recorded next to what it was measured on.
+    Explicit CLI flags still win, so a file is a default, not a lock.
+    """
+    with open(os.path.expanduser(path), 'r') as f:
+        cfg = yaml.safe_load(f)
+    g = cfg.get('gripper') or {}
+    print(f"[task] {cfg.get('name', path)}: {cfg.get('description', '')}")
+    return cfg, g
+
+
+def apply_task_gripper_settings(g):
+    """Push a task file's gripper bounds/thresholds onto the module globals."""
+    global UMI_GRIPPER_CMD_MIN_MM, UMI_GRIPPER_CMD_MAX_MM
+    global UMI_GRIPPER_OBS_THRESHOLD, UMI_GRIPPER_ACTION_THRESHOLD
+    for key, name in (('cmd_min_mm', 'UMI_GRIPPER_CMD_MIN_MM'),
+                      ('cmd_max_mm', 'UMI_GRIPPER_CMD_MAX_MM'),
+                      ('obs_threshold', 'UMI_GRIPPER_OBS_THRESHOLD'),
+                      ('action_threshold', 'UMI_GRIPPER_ACTION_THRESHOLD')):
+        if g.get(key) is None:
+            continue
+        # an explicit env var is a deliberate override for this run, so it wins
+        env_name = name if name.startswith('UMI_') else name
+        if os.environ.get(env_name) is not None:
+            print(f'[task]   {key}: kept {env_name} from the environment')
+            continue
+        globals()[name] = float(g[key])
+        print(f'[task]   {key} -> {name} = {float(g[key])}')
+    assert 0.0 <= UMI_GRIPPER_CMD_MIN_MM < UMI_GRIPPER_CMD_MAX_MM <= UMI_GRIPPER_MAX_WIDTH_MM, (
+        f'task file gives bad bounds [{UMI_GRIPPER_CMD_MIN_MM}, '
+        f'{UMI_GRIPPER_CMD_MAX_MM}], must lie within [0, {UMI_GRIPPER_MAX_WIDTH_MM}]')
+
+
+def preflight_check_camera(black_threshold=12):
+    """Refuse to start if the camera is contended or is producing black frames.
+
+    Two failures have produced a black feed here, and both are invisible until the run
+    is already up:
+
+    1. A previous run still alive and holding the capture card. The next run then calls
+       reset_all_elgato_devices() underneath it, the card re-enumerates (the old node
+       shows up as "(deleted)" in /proc/PID/fd), and the new run gets a valid handle
+       onto a card left mid-reset.
+    2. No signal reaching the card at all -- GoPro asleep, off, or HDMI unplugged.
+
+    Checked here, before the reset and before any hardware is brought up, so the fix is
+    a printed command rather than a black window.
+    """
+    # --- 1. anything else holding a video device, live or deleted node
+    me = os.getpid()
+    holders = {}
+    for entry in glob.glob('/proc/[0-9]*/fd/*'):
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            continue
+        if '/dev/video' not in target:
+            continue
+        pid = int(entry.split('/')[2])
+        if pid == me:
+            continue
+        holders.setdefault(pid, set()).add(target)
+
+    if holders:
+        lines = []
+        for pid, targets in sorted(holders.items()):
+            try:
+                cmd = open(f'/proc/{pid}/cmdline').read().replace('\0', ' ').strip()
+            except OSError:
+                cmd = '<gone>'
+            stale = any('deleted' in t for t in targets)
+            lines.append(f'    pid {pid}{"  [STALE handle]" if stale else ""}: '
+                         f'{cmd[:90]}')
+            for t in sorted(targets):
+                lines.append(f'        {t}')
+        raise SystemExit(
+            '[preflight] another process is holding the capture card:\n'
+            + '\n'.join(lines)
+            + '\n\nStarting now would reset the card underneath it and give this run a '
+              'black feed.\nFix:\n'
+              '    pkill -f "[e]val_real_local"\n'
+              'then rerun. (The [e] stops pkill matching its own command line.)')
+
+    # --- 2. is anything actually arriving
+    paths = sorted(glob.glob('/dev/v4l/by-id/*index0'))
+    if not paths:
+        raise SystemExit(
+            '[preflight] no Elgato capture device under /dev/v4l/by-id/.\n'
+            'Fix: check the USB cable, then    lsusb | grep -i elgato')
+    cap = cv2.VideoCapture(paths[0], cv2.CAP_V4L2)
+    try:
+        if not cap.isOpened():
+            raise SystemExit(f'[preflight] could not open {paths[0]}.\n'
+                             'Fix:\n    sudo chmod -R 777 /dev/bus/usb')
+        frame = None
+        for _ in range(10):        # first frames after open are often blank
+            ok, f = cap.read()
+            if ok and f is not None:
+                frame = f
+                if f.max() >= black_threshold:
+                    break
+    finally:
+        cap.release()
+
+    if frame is None:
+        raise SystemExit(f'[preflight] {paths[0]} opened but returned no frames.\n'
+                         'Fix: power-cycle the GoPro, then rerun.')
+    if frame.max() < black_threshold:
+        raise SystemExit(
+            f'[preflight] camera is producing BLACK frames '
+            f'(max pixel {int(frame.max())}, mean {frame.mean():.1f}).\n'
+            'No signal is reaching the capture card. Usually the GoPro is asleep, '
+            'powered off, or its HDMI is out.\nCheck it is on and outputting, then '
+            'confirm with:\n'
+            f'    ffmpeg -f v4l2 -video_size 1920x1080 -i {paths[0]} -frames:v 1 -y '
+            '/tmp/probe.png')
+    print(f'[preflight] camera OK: {paths[0]} '
+          f'(mean {frame.mean():.1f}, max {int(frame.max())})')
+
+
+def detect_gripper_binary(payload):
+    """Infer from the checkpoint whether gripper_closed was binary during training.
+
+    The normalizer stores the training input_stats. For a signal taking only 0 and 1
+    with P(1)=p, mean is p and std is exactly sqrt(p*(1-p)) -- the largest std any
+    variable bounded to [0,1] can have at that mean. A continuous signal with the same
+    mean necessarily has a smaller one, so a close match is strong evidence the data was
+    two-valued. Both chili_place_plate checkpoints match to four decimals.
+
+    Matters because the policy never saw intermediate values: handing it 0.5 for a
+    half-open gripper is off-distribution on a channel it learned to read as a flag.
+    """
+    sd = payload.get('state_dicts', {}).get('model', {})
+    pre = 'normalizer.params_dict.robot0_gripper_closed.input_stats.'
+    stats = {k[len(pre):]: v for k, v in sd.items() if k.startswith(pre)}
+    if not {'min', 'max', 'mean', 'std'} <= set(stats):
+        print('[preflight] gripper: no normalizer stats found, assuming continuous')
+        return False
+
+    mn = float(np.asarray(stats['min']).ravel()[0])
+    mx = float(np.asarray(stats['max']).ravel()[0])
+    mean = float(np.asarray(stats['mean']).ravel()[0])
+    std = float(np.asarray(stats['std']).ravel()[0])
+    bernoulli_std = math.sqrt(max(mean * (1.0 - mean), 0.0))
+    is_binary = (abs(mn) < 1e-3 and abs(mx - 1.0) < 1e-3
+                 and abs(std - bernoulli_std) < 5e-3)
+    print(f'[preflight] gripper training stats: min={mn:.3f} max={mx:.3f} '
+          f'mean={mean:.4f} std={std:.4f} (bernoulli std would be '
+          f'{bernoulli_std:.4f}) -> {"BINARY" if is_binary else "continuous"}')
+    return is_binary
 
 
 def preflight_check_policy_cfg(cfg):
@@ -393,8 +641,8 @@ def solve_table_collision(ee_pose, gripper_width, height_threshold):
     delta = max(height_threshold - np.min(transformed_keypoints[:, 2]), 0)
     ee_pose[2] += delta
 
-def show_policy_input(obs_dict_np, scale=2, window='policy input'):
-    """Display exactly the camera tensor being handed to the policy.
+def compose_policy_input_frame(obs_dict_np, scale=1):
+    """Render the camera tensor handed to the policy as one BGR image.
 
     obs_dict_np['camera0_rgb'] is what predict_action() consumes, after the env's
     PolicyImageConverter (crop + resize + masks) and after get_real_umi_obs_dict
@@ -404,7 +652,7 @@ def show_policy_input(obs_dict_np, scale=2, window='policy input'):
     """
     imgs = obs_dict_np.get('camera0_rgb')
     if imgs is None:
-        return
+        return None
     frames = []
     imgs = np.asarray(imgs)
     for t, chw in enumerate(imgs):
@@ -419,7 +667,15 @@ def show_policy_input(obs_dict_np, scale=2, window='policy input'):
         cv2.putText(bgr, f'{label}  {chw.shape[2]}x{chw.shape[1]}', (6, 16),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
         frames.append(bgr)
-    cv2.imshow(window, np.hstack(frames))
+    return np.hstack(frames)
+
+
+def show_policy_input(obs_dict_np, scale=2, window='policy input'):
+    """Display compose_policy_input_frame in a window."""
+    frame = compose_policy_input_frame(obs_dict_np, scale=scale)
+    if frame is None:
+        return
+    cv2.imshow(window, frame)
     _ = cv2.pollKey()
 
 
@@ -577,6 +833,15 @@ def solve_sphere_collision(ee_poses, robots_config):
 @click.option('--cpu_video', is_flag=True, default=False,
               help='Record with the CPU h264 encoder instead of hevc_nvenc. Use when '
                    'nvenc fails to initialise CUDA in the forked recorder process.')
+@click.option('--task', 'task_file', type=str, default=None,
+              help='tasks/*.yaml with per-task gripper widths and thresholds. '
+                   'Explicit gripper flags override it.')
+@click.option('--gripper_open_mm', type=float, default=None,
+              help='Commanded width for the OPEN state of a binary policy, mm. Jaws '
+                   'end up ~5 mm tighter (driver offset). Default: the upper bound.')
+@click.option('--gripper_close_mm', type=float, default=None,
+              help='Commanded width for the CLOSED state of a binary policy, mm. Set '
+                   'just under the object diameter, e.g. 78 to grip a 75 mm can.')
 @click.option('--show_policy_img', is_flag=True, default=False,
               help='Open a window showing the exact camera tensor fed to the policy, '
                    'after center crop, resize and gripper mask.')
@@ -601,7 +866,9 @@ def main(input, output, robot_config,
     frequency, command_latency,
     no_mirror, sim_fov, camera_intrinsics, mirror_swap,
     center_crop, no_gripper_mask, mask_dir, dry_run, cpu_video,
-    show_policy_img, inference_augmentation):
+    show_policy_img, inference_augmentation,
+    gripper_open_mm, gripper_close_mm, task_file):
+    global UMI_GRIPPER_BINARY, UMI_GRIPPER_OPEN_MM, UMI_GRIPPER_CLOSE_MM
     # Upstream leaves this at 1, which with use_meters=False means the teleop path
     # would clip width commands to 1 mm -- effectively always shut. Units here are the
     # driver's millimetres, so this gripper's full travel is 80.
@@ -638,6 +905,7 @@ def main(input, output, robot_config,
     payload = torch.load(open(ckpt_path, 'rb'), map_location='cpu', pickle_module=dill)
     cfg = payload['cfg']
     cfg.policy.obs_encoder._target_ = 'inference_obs_encoder.TimmObsEncoder'
+    print("checkpoint:", ckpt_path)
     print("model_name:", cfg.policy.obs_encoder.model_name)
 
     # This file only handles the gripper_closed flavour of shape_meta. A checkpoint
@@ -701,6 +969,45 @@ def main(input, output, robot_config,
     # Preflight, before anything is powered up or connected. Both of these failed the
     # hard way on 2026-08-09: a TCP mismatch lunged the arm at startup, and a
     # checkpoint/code mismatch then crashed the run with the hardware already live.
+    if UMI_GRIPPER_BINARY is None:
+        UMI_GRIPPER_BINARY = detect_gripper_binary(payload)
+    else:
+        print('[preflight] gripper mode forced by UMI_GRIPPER_BINARY: '
+              f'{"binary" if UMI_GRIPPER_BINARY else "continuous"}')
+
+    if task_file is not None:
+        _task_cfg, _task_grip = load_task_config(task_file)
+        apply_task_gripper_settings(_task_grip)
+        # CLI flags win; the file only supplies what was not given explicitly
+        if gripper_open_mm is None:
+            gripper_open_mm = _task_grip.get('open_mm')
+        if gripper_close_mm is None:
+            gripper_close_mm = _task_grip.get('close_mm')
+
+    UMI_GRIPPER_OPEN_MM = gripper_open_mm
+    UMI_GRIPPER_CLOSE_MM = gripper_close_mm
+    for label, val in (('--gripper_open_mm', UMI_GRIPPER_OPEN_MM),
+                       ('--gripper_close_mm', UMI_GRIPPER_CLOSE_MM)):
+        if val is None:
+            continue
+        assert UMI_GRIPPER_CMD_MIN_MM <= val <= UMI_GRIPPER_CMD_MAX_MM, (
+            f'{label}={val} mm is outside the command bounds '
+            f'[{UMI_GRIPPER_CMD_MIN_MM}, {UMI_GRIPPER_CMD_MAX_MM}] and would be '
+            'clipped. Widen them with UMI_GRIPPER_CMD_MIN_MM / UMI_GRIPPER_CMD_MAX_MM.')
+        if not UMI_GRIPPER_BINARY:
+            print(f'[preflight] WARNING: {label} is set but this policy is continuous; '
+                  'the endpoints are ignored and width is interpolated instead.')
+    if UMI_GRIPPER_BINARY:
+        o = (UMI_GRIPPER_OPEN_MM if UMI_GRIPPER_OPEN_MM is not None
+             else UMI_GRIPPER_CMD_MAX_MM)
+        c = (UMI_GRIPPER_CLOSE_MM if UMI_GRIPPER_CLOSE_MM is not None
+             else UMI_GRIPPER_CMD_MIN_MM)
+        print(f'[preflight] binary endpoints: open {o:.1f} mm '
+              f'(jaws ~{o - UMI_GRIPPER_OFFSET_MM:.1f}), close {c:.1f} mm '
+              f'(jaws ~{c - UMI_GRIPPER_OFFSET_MM:.1f}) | thresholds obs '
+              f'{UMI_GRIPPER_OBS_THRESHOLD} action {UMI_GRIPPER_ACTION_THRESHOLD}')
+
+    preflight_check_camera()
     preflight_check_policy_cfg(cfg)
     preflight_check_tcp(robots_config)
 
@@ -786,6 +1093,20 @@ def main(input, output, robot_config,
 
             print("Warming up policy inference")
             obs = env.get_obs()
+
+            # The camera passed preflight before the env reset the capture card, so a
+            # black obs HERE means the reset/reopen wedged the card, not the GoPro.
+            _im = np.asarray(obs['camera0_rgb'][-1])
+            _mx = float(_im.max()) * (255.0 if _im.dtype != np.uint8 else 1.0)
+            print(f'[obs] camera0_rgb after env start: mean='
+                  f'{float(_im.mean()) * (255.0 if _im.dtype != np.uint8 else 1.0):.1f} '
+                  f'max={_mx:.0f} dtype={_im.dtype}')
+            if _mx < 12:
+                raise SystemExit(
+                    '[obs] camera turned BLACK after the env brought it up, although '
+                    'preflight saw a live signal.\nThe capture card is wedged from the '
+                    'reset. Fix: unplug/replug the Elgato USB (or power-cycle the '
+                    'GoPro HDMI), then rerun.')
             episode_start_pose = list()
             for robot_id in range(len(robots_config)):
                 pose = np.concatenate([
@@ -888,6 +1209,7 @@ def main(input, output, robot_config,
                     for key_stroke in press_events:
                         if key_stroke == KeyCode(char='q'):
                             # Exit program
+                            debug_video.close()
                             env.end_episode()
                             exit(0)
                         elif key_stroke == KeyCode(char='c'):
@@ -997,6 +1319,13 @@ def main(input, output, robot_config,
                     eval_t_start = time.time() + start_delay
                     t_start = time.monotonic() + start_delay
                     env.start_episode(eval_t_start)
+                    # debug videos land next to the env's own recording in
+                    # videos/<episode>/: policy_input.mp4 and final_im.mp4, one frame
+                    # per inference
+                    debug_video.start(
+                        os.path.join(output, 'videos',
+                                     str(env.replay_buffer.n_episodes)),
+                        fps=frequency / steps_per_inference)
 
                     # get current pose
                     obs = env.get_obs()
@@ -1034,6 +1363,9 @@ def main(input, output, robot_config,
                                 tx_robot1_robot0=tx_robot1_robot0,
                                 episode_start_pose=episode_start_pose)
                             obs_dict_np = filter_obs_dict(obs_dict_np, cfg.task.shape_meta)
+                            debug_video.write(
+                                'policy_input',
+                                compose_policy_input_frame(obs_dict_np, scale=1))
                             if show_policy_img:
                                 show_policy_input(obs_dict_np)
                             obs_dict = dict_apply(obs_dict_np,
@@ -1126,6 +1458,7 @@ def main(input, output, robot_config,
                             print("Max Duration reached.")
                             stop_episode = True
                         if stop_episode:
+                            debug_video.close()
                             env.end_episode()
                             break
 
@@ -1136,6 +1469,7 @@ def main(input, output, robot_config,
                 except KeyboardInterrupt:
                     print("Interrupted!")
                     # stop robot.
+                    debug_video.close()
                     env.end_episode()
                 
                 print("Stopped.")

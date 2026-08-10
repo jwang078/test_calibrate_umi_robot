@@ -86,10 +86,92 @@ def move_to(gripper, width_mm, label):
             'peak_load': peak_load}
 
 
+def report(gripper, commanded_mm):
+    """Print commanded vs driver-space vs measured, so the offset stays visible."""
+    tick = gripper.get_current_position()
+    driver_mm = float(gripper.interp_tick2mm(tick))
+    reported_mm = driver_mm + gripper.offset      # what get_state() would report
+    load = gripper.get_current_load()
+    print(f"    commanded {commanded_mm:6.1f} mm | driver target "
+          f"{max(0.0, commanded_mm - gripper.offset):6.1f} mm | measured jaws "
+          f"{driver_mm:6.1f} mm | get_state() would report {reported_mm:6.1f} mm")
+    print(f"    tick {tick:>6} | load {load:6.1f}%")
+
+
+def interactive(gripper):
+    """Type a width, watch the jaws go there. For finding the grip width of an object.
+
+    Widths are COMMANDED mm, the same units eval_real_local.py uses. The driver
+    subtracts its offset (%.0f mm) before moving, so the jaws land that much tighter --
+    both numbers are printed after every move.
+    """ % gripper.offset
+    span = gripper.gripper_width
+    print("\n" + "=" * 70)
+    print("interactive gripper control")
+    print("=" * 70)
+    print(f"  <number>   move to that COMMANDED width in mm "
+          f"(jaws end up {gripper.offset:.0f} mm tighter)")
+    print(f"  o          open  ({span + gripper.offset:.0f} mm commanded -> jaws {span:.0f} mm)")
+    print( "  c          close (0 mm commanded -> jaws against the stop)")
+    print( "  +N / -N    step by N mm from the last commanded width")
+    print( "  r          re-read state without moving")
+    print( "  q          quit")
+    print(f"  calibrated span: 0 - {span:.0f} mm jaws\n")
+
+    current = span + gripper.offset   # calibration leaves it open
+    while True:
+        try:
+            raw = input(f"width [{current:.1f} mm]> ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not raw:
+            continue
+        if raw in ("q", "quit", "exit"):
+            break
+        if raw == "r":
+            report(gripper, current)
+            continue
+        if raw == "o":
+            target = span + gripper.offset
+        elif raw == "c":
+            target = 0.0
+        elif raw[0] in "+-" and len(raw) > 1:
+            try:
+                target = current + float(raw)
+            except ValueError:
+                print("    ? expected +N or -N")
+                continue
+        else:
+            try:
+                target = float(raw)
+            except ValueError:
+                print("    ? not a number. try a width in mm, o, c, +N, -N, r or q")
+                continue
+
+        # commanding past span+offset just saturates at the calibrated open position
+        upper = span + gripper.offset
+        if target > upper:
+            print(f"    clamping {target:.1f} -> {upper:.1f} mm (calibrated maximum)")
+            target = upper
+        if target < 0.0:
+            print(f"    clamping {target:.1f} -> 0.0 mm")
+            target = 0.0
+
+        res = move_to(gripper, target, "MOVE ")
+        report(gripper, target)
+        if res['peak_load'] > 40:
+            print(f"    NOTE: peak load {res['peak_load']:.0f}% - squeezing hard or "
+                  "against a stop")
+        current = target
+
+
 @click.command()
 @click.option('--cycles', default=1, help='Number of close/open cycles.')
 @click.option('--settle', default=0.5, help='Seconds to dwell at each position.')
-def main(cycles, settle):
+@click.option('--interactive', '-i', 'interactive_mode', is_flag=True, default=False,
+              help='Type widths and watch the jaws move, instead of the fixed cycle.')
+def main(cycles, settle, interactive_mode):
     print("=" * 70)
     print("UMI gripper test: open -> close -> open")
     print("=" * 70)
@@ -108,6 +190,10 @@ def main(cycles, settle):
         print(f"\ncalibration result: open={open_tick} ticks, "
               f"closed={closed_tick} ticks, span={abs(closed_tick - open_tick)} ticks "
               f"({80.0 / max(abs(closed_tick - open_tick), 1):.4f} mm/tick)")
+
+        if interactive_mode:
+            interactive(gripper)
+            return 0
 
         print("\n--- cycling ---")
         results.append(move_to(gripper, OPEN_MM, "OPEN "))
