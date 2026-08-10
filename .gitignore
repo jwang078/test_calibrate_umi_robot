@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Model checkpoints (too large for GitHub — 100 MB per-file limit)
+policies/
+*.ckpt
+*.pt
+*.pth
+
+# Calibration image datasets and captured runs
+data/
+data_old/
+extrinsics_output/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp

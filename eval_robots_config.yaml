@@ -1,0 +1,37 @@
+{
+  # Single UR5e + UMI gripper, for eval_real_local.py.
+  # Copied from demo_universal_manipulation_interface/example/eval_robots_config.yaml
+  # with the robot_ip confirmed reachable at 192.168.0.11 (dashboard reported
+  # PolyScope 5.25, safety NORMAL).
+  #
+  # tcp_offset 0.235 is upstream's value for the UMI gripper -- the line annotated
+  # "#Gripper" in universal_manipulation_interface/example/eval_robots_config.yaml.
+  # The 0.21 those forks leave active is the pruner. Applied as a pure translation
+  # along flange Z (bimanual_umi_env.py builds [0,0,tcp_offset,0,0,0] for setTcp).
+  # Measured on this build: 0.23, i.e. 5 mm under; using upstream's number.
+  "robots": [
+    {
+      "robot_type": "ur5e",
+      "robot_ip": "192.168.0.11",
+      "robot_obs_latency": 0.0002, "robot_action_latency": 0.1, "tcp_offset": 0.235,
+      # table height for finger-table collision avoidance, -inf to disable
+      "height_threshold": -0.01,
+      "husky_threshold": 0,
+      # sphere collision primitive for inter-gripper collision avoidance, 0 to disable
+      "sphere_radius": 0.1, "sphere_center": [0, -0.06, -0.185]
+    }
+  ],
+  "grippers": [
+    {
+      "gripper_ip": "192.168.0.18",
+      "gripper_port": 1000, "gripper_obs_latency": 0.024, "gripper_action_latency": 0.241
+    }
+  ],
+  # unused with a single arm, but BimanualUmiEnv reads it unconditionally
+  "tx_left_right": [
+    [ 0.99996206,  0.00661996,  0.00566226, -0.01676012],
+    [-0.00663261,  0.99997554,  0.0022186 , -0.60552492],
+    [-0.00564743, -0.00225607,  0.99998151, -0.007277  ],
+    [ 0.        ,  0.        ,  0.        ,  1.        ]
+  ]
+}

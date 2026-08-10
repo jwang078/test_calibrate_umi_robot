@@ -1,0 +1,20 @@
+{
+    "final_reproj_error": 0.11986634272855091,
+    "fps": 60.0,
+    "image_height": 1080,
+    "image_width": 1920,
+    "intrinsic_type": "FISHEYE",
+    "intrinsics": {
+        "aspect_ratio": 1.0023326426389465,
+        "focal_length": 418.09570854518154,
+        "principal_pt_x": 952.0041469427606,
+        "principal_pt_y": 541.4562554619728,
+        "radial_distortion_1": -0.025483521373862235,
+        "radial_distortion_2": -0.02310818024771913,
+        "radial_distortion_3": 0.009991664134530745,
+        "radial_distortion_4": -0.0028403450977021283,
+        "skew": 0.0
+    },
+    "nr_calib_images": 243,
+    "stabelized": false
+}

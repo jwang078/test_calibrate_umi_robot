@@ -1,0 +1,23 @@
+{
+    "final_reproj_error": 0.31461534365849964,
+    "fps": 60.0,
+    "image_height": 1080,
+    "image_width": 1920,
+    "intrinsic_type": "PINHOLE",
+    "intrinsics": {
+        "focal_length_x": 744.487597260543,
+        "focal_length_y": 614.910537528004,
+        "principal_pt_x": 970.8489787128597,
+        "principal_pt_y": 550.0295884949479,
+        "skew": 0.0,
+        "radial_distortion": [
+            -0.41877247942061546,
+            0.14539054684116884,
+            -0.005920989325015672,
+            -0.0001599738700197552,
+            -0.021472315316909362
+        ]
+    },
+    "nr_calib_images": 118,
+    "stabelized": false
+}

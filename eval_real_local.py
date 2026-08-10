@@ -1,0 +1,1199 @@
+"""
+Usage:
+(umi): python scripts_real/eval_real_umi.py -i data/outputs/2023.10.26/02.25.30_train_diffusion_unet_timm_umi/checkpoints/latest.ckpt -o data_local/cup_test_data
+
+================ Human in control ==============
+Robot movement:
+Move your SpaceMouse to move the robot EEF (locked in xy plane).
+Press SpaceMouse right button to unlock z axis.
+Press SpaceMouse left button to enable rotation axes.
+
+Recording control:
+Click the opencv window (make sure it's in focus).
+Press "C" to start evaluation (hand control over to policy).
+Press "Q" to exit program.
+
+================ Policy in control ==============
+Make sure you can hit the robot hardware emergency-stop button quickly! 
+
+Recording control:
+Press "S" to stop evaluation and gain control back.
+"""
+
+# %%
+import os
+import sys
+import pathlib
+import time
+from multiprocessing.managers import SharedMemoryManager
+
+# Import umi/diffusion_policy from the upstream checkout without modifying anything in
+# it - every change for this policy lives in this file. Override with UMI_ROOT=...
+UMI_ROOT = os.environ.get(
+    'UMI_ROOT', '/home/amiga-bak/johnkim/demo_universal_manipulation_interface')
+if UMI_ROOT not in sys.path:
+    sys.path.insert(0, UMI_ROOT)
+
+# this folder, so gripper_driver.py and local_gripper_controller.py resolve no matter
+# what the working directory is (main() chdir's into UMI_ROOT)
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import av
+import click
+import cv2
+import yaml
+import dill
+import hydra
+import numpy as np
+import scipy.spatial.transform as st
+import torch
+from omegaconf import OmegaConf
+import json
+from diffusion_policy.common.replay_buffer import ReplayBuffer
+from diffusion_policy.common.cv2_util import (
+    get_image_transform
+)
+from umi.common.cv_util import (
+    parse_fisheye_intrinsics,
+    FisheyeRectConverter,
+    draw_predefined_mask
+)
+from diffusion_policy.common.pytorch_util import dict_apply
+from diffusion_policy.workspace.base_workspace import BaseWorkspace
+from umi.common.precise_sleep import precise_wait
+
+# ---------------------------------------------------------------------------------
+# Use the UMI gripper, not the pruner.
+#
+# umi/real_world/gripper_controller.py:11 imports GripperDriver from pruner_driver, so
+# BimanualUmiEnv drives this gripper as a pair of shears. local_gripper_controller.py
+# is that file copied into this folder with only that import changed.
+#
+# bimanual_umi_env does `from umi.real_world.gripper_controller import GripperController`
+# at import time, so the swap has to happen on the module object BEFORE that import
+# below -- rebinding afterwards would leave bimanual_umi_env holding the upstream class.
+# ---------------------------------------------------------------------------------
+import umi.real_world.gripper_controller as _upstream_gripper_controller
+from local_gripper_controller import GripperController as _LocalGripperController
+_upstream_gripper_controller.GripperController = _LocalGripperController
+
+from umi.real_world.bimanual_umi_env import BimanualUmiEnv
+from umi.real_world.keystroke_counter import (
+    KeystrokeCounter, Key, KeyCode
+)
+from umi.real_world.real_inference_util import (get_real_obs_dict,
+                                                get_real_obs_resolution,
+                                                get_real_umi_obs_dict,
+                                                get_real_umi_action)
+from umi.real_world.spacemouse_shared_memory import Spacemouse
+from umi.common.pose_util import pose_to_mat, mat_to_pose
+
+OmegaConf.register_new_resolver("eval", eval, replace=True)
+
+#DEFAULT_HOME_POSE = np.array([[0.12357797, -0.42613301,  0.12051668,  0.07648574, -2.91123652,  0.97365308]])
+#DEFAULT_PLACE_POSE1 = np.array([[-0.39994505, -0.19403139,  0.13250884, -1.61301315, -2.01612091,  0.62840259]])
+#DEFAULT_PLACE_POSE2 = np.array([[-0.39994505, -0.19403139,  0.13250884, -1.61301315, -2.01612091,  0.62840259]])
+DEFAULT_HOME_POSE = np.array([[0.07694867, -0.51140469,  0.15070903,  2.37816143, -0.09368005,  0.08724988]])
+DEFAULT_PLACE_POSE1 = np.array([[0.02468867227437443, -0.5112246870994449, 0.152429029345515, 2.3781614303589023, -0.09368004649880722, 0.08724988251926041]])
+DEFAULT_PLACE_POSE2 = np.array([[0.024688686710721216, -0.5158646137714775, 0.18353437288599483, 2.37816143023151, -0.09368004687151163, 0.08724988279573753]])
+
+# ---------------------------------------------------------------------------------
+# gripper_width <-> gripper_closed
+#
+# chili_place_plate.ckpt was trained with an obs key `robot0_gripper_closed`, while
+# BimanualUmiEnv reports `robot0_gripper_width`. "closed" means the jaws are near
+# touching and "open" means near maximum travel, so the two are the same quantity
+# normalized and flipped.
+#
+# UNITS: bimanual_umi_env.py:255 builds the controller with use_meters=False, so
+# gripper_controller.py sets scale = 1.0 and its `* self.scale` / `/ self.scale` lines
+# are no-ops -- the "meters to mm" comments there describe a path that is not taken.
+# The value therefore arrives in whatever unit the driver uses. With the UMI driver
+# (see local_gripper_controller.py) that is get_state()['position'] in MILLIMETRES,
+# 0 = closed and 80 = fully open, the same convention test_gripper.py uses.
+#
+# Treated as continuous rather than a hard 0/1 threshold: if the policy really did
+# learn a binary signal its outputs sit near 0 and 1 anyway and map to fully open /
+# fully closed, whereas thresholding a continuous signal would throw away the
+# intermediate widths. Set UMI_GRIPPER_BINARY=1 to threshold instead.
+# ---------------------------------------------------------------------------------
+UMI_GRIPPER_MAX_WIDTH_MM = 80.0   # matches OPEN_MM in test_gripper.py
+UMI_GRIPPER_BINARY = os.environ.get('UMI_GRIPPER_BINARY', '0') == '1'
+
+# Bounds on what we COMMAND, to keep the jaws off both mechanical stops.
+#
+# gripper_driver.set_gripper_width subtracts self.offset (5 mm) before converting to
+# ticks, so commanding W puts the jaws at W-5 mm.
+#
+# Closed end: commanding 0 targets 0 mm and drives into the stop. A test_gripper.py run
+# measured the jaws settling at 1.3 mm having never reached target, with peak load 46.5%
+# against 7-35% for free moves -- i.e. it stalls against the mechanism and holds there.
+# Commanding 8 mm puts the jaws near 3 mm, closed but off the stop.
+#
+# Open end: the calibrated open position is derived from wheel geometry, not measured
+# against a physical limit, so the true open extreme is unknown. The same run showed
+# 35.5% peak load returning to open versus 7.2% on the first move, which suggests some
+# binding out there. 78 mm backs off ~2 mm from the widest we have evidence for.
+#
+# Both are commanded-width limits in mm and only affect the ACTION path; observations
+# still report the true measured width. Widen or disable via the env vars.
+# Teleop gripper speed, MILLIMETRES per second. Upstream's 0.5 was metres/s, which
+# crossed the 0.08 m range in ~0.16 s. With gripper_target_pos in the driver's
+# millimetres that same 0.5 becomes 0.05 mm per 10 Hz cycle -- 140 s to cross the 70 mm
+# range, which reads as the spacemouse buttons doing nothing at all. 40 mm/s crosses it
+# in about 1.8 s.
+UMI_GRIPPER_SPEED_MM_S = float(os.environ.get('UMI_GRIPPER_SPEED_MM_S', '40.0'))
+UMI_GRIPPER_CMD_MIN_MM = float(os.environ.get('UMI_GRIPPER_CMD_MIN_MM', '8.0'))
+UMI_GRIPPER_CMD_MAX_MM = float(os.environ.get('UMI_GRIPPER_CMD_MAX_MM', '78.0'))
+assert 0.0 <= UMI_GRIPPER_CMD_MIN_MM < UMI_GRIPPER_CMD_MAX_MM <= UMI_GRIPPER_MAX_WIDTH_MM, (
+    f'bad gripper command bounds: [{UMI_GRIPPER_CMD_MIN_MM}, {UMI_GRIPPER_CMD_MAX_MM}] '
+    f'must lie within [0, {UMI_GRIPPER_MAX_WIDTH_MM}]')
+
+
+def gripper_width_to_closed(width_mm):
+    """Env width in mm (0 shut, 80 open) -> the policy's `closed` scalar (0..1)."""
+    closed = 1.0 - np.asarray(width_mm, dtype=np.float64) / UMI_GRIPPER_MAX_WIDTH_MM
+    closed = np.clip(closed, 0.0, 1.0)
+    if UMI_GRIPPER_BINARY:
+        closed = (closed > 0.5).astype(np.float64)
+    return closed
+
+
+def gripper_closed_to_width(closed):
+    """The policy's `closed` scalar -> a width command in mm for gripper_driver.
+
+    Bounded to [UMI_GRIPPER_CMD_MIN_MM, UMI_GRIPPER_CMD_MAX_MM] so a policy asking for
+    fully shut or fully open does not park the jaws against a mechanical stop and hold
+    there. Only the command is bounded; observations remain the true measured width.
+    """
+    closed = np.clip(np.asarray(closed, dtype=np.float64), 0.0, 1.0)
+    if UMI_GRIPPER_BINARY:
+        closed = (closed > 0.5).astype(np.float64)
+    width = (1.0 - closed) * UMI_GRIPPER_MAX_WIDTH_MM
+    return np.clip(width, UMI_GRIPPER_CMD_MIN_MM, UMI_GRIPPER_CMD_MAX_MM)
+
+
+def add_gripper_closed_obs(env_obs, n_robots):
+    """Add robot{i}_gripper_closed alongside the env's robot{i}_gripper_width.
+
+    Additive on purpose: the width keys stay untouched so recording, logging and the
+    teleop path downstream keep seeing exactly what they expect.
+    """
+    for i in range(n_robots):
+        width = env_obs.get(f'robot{i}_gripper_width')
+        if width is not None:
+            env_obs[f'robot{i}_gripper_closed'] = gripper_width_to_closed(width)
+    return env_obs
+
+
+def convert_action_gripper(action, n_robots):
+    """get_real_umi_action returns 7 values per robot: [x,y,z,rx,ry,rz,grip].
+
+    The policy's 10-vector carries `closed` in its last slot and that passes straight
+    through, so element 6 arrives as `closed` where the env wants meters.
+    """
+    action = np.asarray(action).copy()
+    for i in range(n_robots):
+        action[..., 7 * i + 6] = gripper_closed_to_width(action[..., 7 * i + 6])
+    return action
+
+
+def preflight_check_tcp(robots_config, tol_pos=0.002, tol_rot=0.01):
+    """Abort unless the robot's active TCP already matches the configured tcp_offset.
+
+    rtde_interpolation_controller.py:238 calls rtde_c.setTcp(...) on the control
+    connection, then immediately reads rtde_r.getActualTCPPose() on a *separate*
+    receive connection with no delay and no verification. If the robot's active TCP
+    differs from the configured one, that read can come back expressed in the old
+    frame, and the controller's very first servoL then drives the arm until the new
+    TCP reaches those old coordinates -- a motion equal to the difference between the
+    two definitions, at vel=0.5/acc=0.5, before any collision guard is in play.
+
+    On 2026-08-09 the pendant held 0,0,0 while the config asked for 0.235, and the arm
+    lunged 23.5 cm into a self-collision at startup, damaging the end effector.
+
+    This is read-only: getTCPOffset() then disconnect. Nothing is commanded. It runs
+    before any hardware is brought up, so a mismatch stops the program rather than the
+    robot. There is deliberately no flag to skip it.
+    """
+    from rtde_control import RTDEControlInterface
+
+    for i, rc in enumerate(robots_config):
+        ip = rc['robot_ip']
+        expected = np.array([0., 0., float(rc['tcp_offset']), 0., 0., 0.])
+        # same rate bimanual_umi_env uses, so we talk to the robot the way it will
+        freq = 100 if rc['robot_type'] == 'ur5e' else 125
+
+        try:
+            rtde_c = RTDEControlInterface(hostname=ip, frequency=freq)
+        except Exception as e:
+            raise SystemExit(
+                f'[preflight] robot{i} at {ip}: could not connect to verify the TCP '
+                f'({e}).\nRefusing to start: an unverified TCP is what caused the '
+                'startup lunge. Check the robot is powered, reachable, and in Remote '
+                'Control mode.')
+        try:
+            actual = np.array(rtde_c.getTCPOffset(), dtype=float)
+        finally:
+            try:
+                rtde_c.stopScript()
+            except Exception:
+                pass
+            try:
+                rtde_c.disconnect()
+            except Exception:
+                pass
+
+        d_pos = float(np.abs(actual[:3] - expected[:3]).max())
+        d_rot = float(np.abs(actual[3:] - expected[3:]).max())
+        if d_pos > tol_pos or d_rot > tol_rot:
+            raise SystemExit(
+                f'[preflight] robot{i} at {ip}: TCP MISMATCH -- refusing to start.\n'
+                f'  robot active TCP : {np.round(actual, 4).tolist()}\n'
+                f'  config tcp_offset: {np.round(expected, 4).tolist()}\n'
+                f'  difference       : {d_pos * 1000:.1f} mm, {d_rot:.4f} rad\n\n'
+                f'Starting like this would servo the arm about {d_pos * 1000:.0f} mm '
+                'on the first control cycle.\n'
+                'Fix by making the two agree: set the TCP on the pendant under\n'
+                '  Installation -> General -> TCP   (millimetres; Z is along the tool)\n'
+                'to match tcp_offset in the robot config, or edit the config to match '
+                'the pendant.\n'
+                'The pendant needs Local Control + Manual mode to edit Installation.')
+
+        print(f'[preflight] robot{i} TCP verified: z={actual[2]:.4f} m '
+              f'(config {expected[2]:.4f}, diff {d_pos * 1000:.2f} mm)')
+
+
+# Config keys the training codebase had that this checkout does not. Only keys that
+# are training-time augmentation -- no modules, no weights -- belong here; anything
+# architectural must fail loudly instead, which is what preflight_check_policy_cfg does
+# with whatever is left.
+#
+# add_gaussian_blur (0.3 in chili_place_plate.ckpt): verified by building the model
+# with it removed, giving 0 missing params, 0 shape mismatches and 30 extra keys that
+# are all normalizer.params_dict.* (which load_payload populates). load_payload then
+# succeeds and predict_action returns the expected (16, 10). It only ever perturbed
+# training images, so dropping it does not change the learned function.
+DROPPABLE_CFG_KEYS = {
+    'policy.obs_encoder': {'add_gaussian_blur'},
+}
+
+
+def strip_incompatible_cfg_keys(cfg):
+    """Remove known training-only keys this checkout's classes cannot accept."""
+    OmegaConf.set_struct(cfg, False)
+    for node_key, keys in DROPPABLE_CFG_KEYS.items():
+        node = OmegaConf.select(cfg, node_key)
+        if node is None:
+            continue
+        for k in sorted(keys):
+            if k in node:
+                value = node.pop(k)
+                print(f'[preflight] dropped {node_key}.{k} = {value} '
+                      '(training-time augmentation, absent from this checkout)')
+    return cfg
+
+
+def preflight_check_policy_cfg(cfg):
+    """Catch checkpoint/code mismatches before any hardware is brought up.
+
+    Model construction is deliberately deferred until after the env forks (see the
+    CUDA-vs-nvenc comment at the call site), so a checkpoint whose config does not
+    match this checkout only blows up once cameras, gripper and robot are already
+    running -- which is how the add_gaussian_blur TypeError was hit with the arm live.
+
+    Comparing the target's __init__ signature against the config keys needs neither
+    CUDA nor a fork, so it can run first.
+    """
+    import inspect
+
+    for key in ('policy', 'policy.obs_encoder'):
+        node = OmegaConf.select(cfg, key)
+        if node is None or '_target_' not in node:
+            continue
+        try:
+            cls = hydra.utils.get_class(node['_target_'])
+        except Exception as e:
+            raise SystemExit(
+                f'[preflight] cannot import {key}._target_ = {node["_target_"]}: {e}')
+
+        sig = inspect.signature(cls.__init__)
+        if any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values()):
+            continue  # **kwargs swallows anything, nothing to check
+
+        accepted = set(sig.parameters) - {'self'}
+        given = {k for k in node.keys() if not k.startswith('_')}
+        unknown = sorted(given - accepted)
+        if unknown:
+            raise SystemExit(
+                f'[preflight] {key}._target_ = {node["_target_"]}\n'
+                f'  does not accept: {unknown}\n\n'
+                'The checkpoint was trained against a different version of this code, '
+                'so it cannot be instantiated here.\nRefusing to start before bringing '
+                'up the robot and cameras.')
+
+    print('[preflight] policy config matches this checkout')
+
+
+_warned_extra_obs = set()
+
+
+def filter_obs_dict(obs_dict_np, shape_meta):
+    """Keep only the obs keys this checkpoint was trained on.
+
+    get_real_umi_obs_dict adds robot{i}_eef_rot_axis_angle_wrt_start unconditionally
+    whenever episode_start_pose is given (real_inference_util.py:167), without checking
+    shape_meta. Upstream checkpoints list that key, so the extra entry is harmless
+    there. This one does not, and LinearNormalizer.normalize() then raises
+    AttributeError on a key it holds no statistics for.
+
+    Filtering against shape_meta rather than hardcoding the key keeps this correct for
+    a checkpoint that does want _wrt_start: episode_start_pose is still passed through,
+    so the key survives the filter whenever shape_meta asks for it.
+    """
+    wanted = set(shape_meta['obs'].keys())
+    extra = sorted(set(obs_dict_np) - wanted)
+    for k in extra:
+        if k not in _warned_extra_obs:   # once per key, not per inference
+            _warned_extra_obs.add(k)
+            print(f'[obs] dropping {k}: produced by get_real_umi_obs_dict but absent '
+                  'from this checkpoint\'s shape_meta')
+    return {k: v for k, v in obs_dict_np.items() if k in wanted}
+
+
+class CenterCropConverter:
+    """Center-crop to a region that is square in the world, then resize to the policy input.
+
+    BimanualUmiEnv's default path calls get_image_transform(1920x1080 -> 224x224), which
+    scales to 399x224 and center-crops. That preserves *pixel* aspect, which is only the
+    right thing when pixels are square.
+
+    This capture is anamorphic: the fisheye calibration puts fx/fy at ~1.19, so a square
+    patch of the world covers ~1.19x more pixels horizontally than vertically. Squaring a
+    square pixel region therefore hands the policy a horizontally stretched image. Here
+    the crop is made pixel_aspect times wider than it is tall, so squaring it during the
+    resize removes the stretch.
+
+    Plugged in via the env's fisheye_converter hook, which wants .forward(img) -> BGR at
+    the policy resolution. That branch skips the gripper mask the default path applies,
+    so it is reapplied here to keep the two paths comparable.
+    """
+
+    def __init__(self, out_size, pixel_aspect=1.0, mirror=False, gripper_mask=True):
+        self.out_size = tuple(out_size)
+        self.pixel_aspect = pixel_aspect
+        self.mirror = mirror
+        self.gripper_mask = gripper_mask
+        # geometry depends on the incoming frame, which the env owns; resolve on the
+        # first call rather than hardcoding a capture resolution here
+        self._geom = None
+
+    def _resolve(self, ih, iw):
+        ow, oh = self.out_size
+        # world-square crop: (cw / pixel_aspect) / ch == ow / oh
+        ch = float(ih)
+        cw = ch * self.pixel_aspect * (ow / oh)
+        if cw > iw:  # too wide to fit, clamp on width instead
+            cw = float(iw)
+            ch = cw / (self.pixel_aspect * (ow / oh))
+        cw, ch = int(round(cw)), int(round(ch))
+        self._geom = (cw, ch, (iw - cw) // 2, (ih - ch) // 2)
+        print(f'  center crop: {iw}x{ih} -> crop {cw}x{ch} at '
+              f'({self._geom[2]},{self._geom[3]}) -> {ow}x{oh}')
+
+    def __repr__(self):
+        return (f'CenterCropConverter(out={self.out_size[0]}x{self.out_size[1]}, '
+                f'pixel_aspect={self.pixel_aspect:.4f}, mirror={self.mirror})')
+
+    def forward(self, img):
+        if self._geom is None:
+            self._resolve(img.shape[0], img.shape[1])
+        cw, ch, x0, y0 = self._geom
+        crop = img[y0:y0 + ch, x0:x0 + cw]
+        out = cv2.resize(crop, self.out_size, interpolation=cv2.INTER_AREA)
+        out = np.ascontiguousarray(out)
+        if self.gripper_mask:
+            # black is symmetric under the env's later BGR->RGB flip, so applying it
+            # here matches what the default path draws after its own conversion
+            out = draw_predefined_mask(out, color=(0, 0, 0), mirror=self.mirror,
+                                       gripper=True, finger=False, use_aa=True)
+        return out
+
+
+def solve_table_collision(ee_pose, gripper_width, height_threshold):
+    finger_thickness = 25.5 / 1000
+    keypoints = list()
+    for dx in [-1, 1]:
+        for dy in [-1, 1]:
+            keypoints.append((dx * gripper_width / 2, dy * finger_thickness / 2, 0))
+    keypoints = np.asarray(keypoints)
+    rot_mat = st.Rotation.from_rotvec(ee_pose[3:6]).as_matrix()
+    transformed_keypoints = np.transpose(rot_mat @ np.transpose(keypoints)) + ee_pose[:3]
+    delta = max(height_threshold - np.min(transformed_keypoints[:, 2]), 0)
+    ee_pose[2] += delta
+
+def show_policy_input(obs_dict_np, scale=2, window='policy input'):
+    """Display exactly the camera tensor being handed to the policy.
+
+    obs_dict_np['camera0_rgb'] is what predict_action() consumes, after the env's
+    CenterCropConverter (crop + resize + gripper mask) and after get_real_umi_obs_dict
+    converted it to TCHW float RGB in 0..1. Undoing only the tensor packing -- not the
+    crop or the mask -- shows what the network actually sees, including its 2-step
+    history side by side, oldest on the left.
+    """
+    imgs = obs_dict_np.get('camera0_rgb')
+    if imgs is None:
+        return
+    frames = []
+    imgs = np.asarray(imgs)
+    for t, chw in enumerate(imgs):
+        hwc = np.moveaxis(chw, 0, -1)                    # CHW -> HWC
+        bgr = np.ascontiguousarray(hwc[..., ::-1])       # RGB -> BGR for imshow
+        bgr = np.clip(bgr * 255.0, 0, 255).astype(np.uint8)
+        if scale != 1:
+            bgr = cv2.resize(bgr, None, fx=scale, fy=scale,
+                             interpolation=cv2.INTER_NEAREST)
+        label = 't (latest)' if t == len(imgs) - 1 else f't-{len(imgs) - 1 - t}'
+        cv2.rectangle(bgr, (0, 0), (bgr.shape[1], 22), (0, 0, 0), -1)
+        cv2.putText(bgr, f'{label}  {chw.shape[2]}x{chw.shape[1]}', (6, 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        frames.append(bgr)
+    cv2.imshow(window, np.hstack(frames))
+    _ = cv2.pollKey()
+
+
+def dry_run_tag(dry_run):
+    """Marker for user-facing choice points. Empty unless dry-run is on, so normal
+    runs print exactly what they printed before."""
+    return '  [DRY RUN - robot will NOT move]' if dry_run else ''
+
+
+def report_dry_run_actions(this_target_poses, env, robots_config):
+    """Print what an inference WOULD have commanded, without commanding it.
+
+    Reports each step's displacement from where the robot actually is, so an
+    out-of-distribution policy can be judged on the size of the motion it wants before
+    any of it reaches the arm.
+    """
+    poses = np.asarray(this_target_poses)
+    states = env.get_robot_state()
+    for robot_idx in range(len(robots_config)):
+        curr = np.asarray(states[robot_idx]['TargetTCPPose'])[:3]
+        tgt = poses[:, robot_idx * 7: robot_idx * 7 + 3]
+        grip = poses[:, robot_idx * 7 + 6]
+        step_jump = np.linalg.norm(np.diff(tgt, axis=0), axis=1) if len(tgt) > 1 else np.zeros(1)
+        from_now = np.linalg.norm(tgt - curr[None, :], axis=1)
+        print(f'  [dry-run] robot{robot_idx}: {len(tgt)} steps | '
+              f'displacement from current {from_now.min() * 1000:.0f}-'
+              f'{from_now.max() * 1000:.0f} mm | max step-to-step '
+              f'{step_jump.max() * 1000:.0f} mm | gripper '
+              f'{grip.min():.1f}-{grip.max():.1f} mm')
+        if from_now.max() > 0.15:
+            print(f'  [dry-run] WARNING: would move up to '
+                  f'{from_now.max() * 1000:.0f} mm from the current pose')
+
+        # the raw chunk exactly as env.exec_actions would have received it
+        chunk = poses[:, robot_idx * 7: robot_idx * 7 + 7]
+        print(f'  [dry-run] raw action chunk robot{robot_idx} '
+              f'{chunk.shape} = [x y z | rx ry rz | grip_mm], base frame, metres:')
+        print(f'           {"step":>4}  {"x":>8} {"y":>8} {"z":>8} | '
+              f'{"rx":>7} {"ry":>7} {"rz":>7} | {"grip":>6}   (d_from_now)')
+        for i, row in enumerate(chunk):
+            print(f'           {i:>4}  {row[0]:8.4f} {row[1]:8.4f} {row[2]:8.4f} | '
+                  f'{row[3]:7.3f} {row[4]:7.3f} {row[5]:7.3f} | {row[6]:6.1f}   '
+                  f'{from_now[i] * 1000:7.1f} mm')
+
+
+def solve_table_collision_mm(ee_pose, gripper_width_mm, height_threshold):
+    """solve_table_collision with the gripper width given in MILLIMETRES.
+
+    solve_table_collision builds finger keypoints at +/- gripper_width/2 and compares
+    them against height_threshold, all in metres. gripper_target_pos and the action's
+    gripper element are in the driver's millimetres, so passing them straight in put the
+    keypoints tens of metres away, made the minimum keypoint Z hugely negative, and the
+    correction then added metres to the commanded Z on every control cycle.
+    """
+    gripper_width_m = float(gripper_width_mm) / 1000.0
+    assert 0.0 <= gripper_width_m <= 0.2, (
+        f'gripper width {gripper_width_m:.3f} m is out of range for this gripper; '
+        'a unit mix-up would silently corrupt the table-collision correction')
+    return solve_table_collision(ee_pose, gripper_width_m, height_threshold)
+
+
+def solve_ground_collision(ee_pose, height_threshold):
+    finger_thickness = 0.0255
+    gripper_width = 0.08
+    keypoints = list()
+    for dx in [-1, 1]:
+        for dy in [-1, 1]:
+            keypoints.append((dx * gripper_width / 2, dy * finger_thickness / 2, 0))
+    # Add keypoints for camera
+    camera_width = 0.06
+    camera_height = 0.09
+    camera_depth = 0.0225
+    camera_offset = 0.13
+    for dx in [-1, 1]:
+        for dy in [1, -1]: # Real camera on -1, but safer to have both
+            for dz in [-1, 1]:
+                keypoints.append((dx * camera_width, dy * camera_height, -camera_offset + dz * camera_depth))
+    keypoints = np.asarray(keypoints)
+    rot_mat = st.Rotation.from_rotvec(ee_pose[3:6]).as_matrix()
+    transformed_keypoints = np.transpose(rot_mat @ np.transpose(keypoints)) + ee_pose[:3]
+    delta = max(height_threshold - np.min(transformed_keypoints[:, 2]), 0)
+    ee_pose[2] += delta
+
+def solve_husky_collision(ee_pose, husky_threshold):
+    wrist_diameter = 0.08
+    tip_to_wrist = -0.37
+    keypoints = list()
+    for dx in [-1, 1]:
+        for dy in [-1, 1]:
+            keypoints.append((dx * wrist_diameter / 2, dy * wrist_diameter / 2, tip_to_wrist))
+    keypoints = np.asarray(keypoints)
+    rot_mat = st.Rotation.from_rotvec(ee_pose[3:6]).as_matrix()
+    transformed_keypoints = np.transpose(rot_mat @ np.transpose(keypoints)) + ee_pose[:3]
+    delta = min(husky_threshold - np.max(transformed_keypoints[:, 1]), 0)
+    ee_pose[1] += delta
+
+def solve_sphere_collision(ee_poses, robots_config):
+    num_robot = len(robots_config)
+    this_that_mat = np.identity(4)
+    this_that_mat[:3, 3] = np.array([0, 0.89, 0]) # TODO: very hacky now!!!!
+
+    for this_robot_idx in range(num_robot):
+        for that_robot_idx in range(this_robot_idx + 1, num_robot):
+            this_ee_mat = pose_to_mat(ee_poses[this_robot_idx][:6])
+            this_sphere_mat_local = np.identity(4)
+            this_sphere_mat_local[:3, 3] = np.asarray(robots_config[this_robot_idx]['sphere_center'])
+            this_sphere_mat_global = this_ee_mat @ this_sphere_mat_local
+            this_sphere_center = this_sphere_mat_global[:3, 3]
+
+            that_ee_mat = pose_to_mat(ee_poses[that_robot_idx][:6])
+            that_sphere_mat_local = np.identity(4)
+            that_sphere_mat_local[:3, 3] = np.asarray(robots_config[that_robot_idx]['sphere_center'])
+            that_sphere_mat_global = this_that_mat @ that_ee_mat @ that_sphere_mat_local
+            that_sphere_center = that_sphere_mat_global[:3, 3]
+
+            distance = np.linalg.norm(that_sphere_center - this_sphere_center)
+            threshold = robots_config[this_robot_idx]['sphere_radius'] + robots_config[that_robot_idx]['sphere_radius']
+            # print(that_sphere_center, this_sphere_center)
+            if distance < threshold:
+                print('avoid collision between two arms')
+                half_delta = (threshold - distance) / 2
+                normal = (that_sphere_center - this_sphere_center) / distance
+                this_sphere_mat_global[:3, 3] -= half_delta * normal
+                that_sphere_mat_global[:3, 3] += half_delta * normal
+                
+                ee_poses[this_robot_idx][:6] = mat_to_pose(this_sphere_mat_global @ np.linalg.inv(this_sphere_mat_local))
+                ee_poses[that_robot_idx][:6] = mat_to_pose(np.linalg.inv(this_that_mat) @ that_sphere_mat_global @ np.linalg.inv(that_sphere_mat_local))
+
+@click.command()
+@click.option('--input', '-i', required=True, help='Path to checkpoint')
+@click.option('--output', '-o', required=True, help='Directory to save recording')
+@click.option('--robot_config', '-rc',
+              default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   'eval_robots_config.yaml'),
+              show_default=True,
+              help='Path to robot_config yaml file. Defaults to the copy sitting next '
+                   'to this script, never the one inside the upstream checkout.')
+@click.option('--match_dataset', '-m', default=None, help='Dataset used to overlay and adjust initial condition')
+@click.option('--match_episode', '-me', default=None, type=int, help='Match specific episode from the match dataset')
+@click.option('--match_camera', '-mc', default=0, type=int)
+@click.option('--camera_reorder', '-cr', default='0')
+@click.option('--vis_camera_idx', default=0, type=int, help="Which RealSense camera to visualize.")
+@click.option('--init_joints', '-j', is_flag=True, default=False, help="Whether to initialize robot joint configuration in the beginning.")
+@click.option('--steps_per_inference', '-si', default=6, type=int, help="Action horizon for inference.")
+@click.option('--max_duration', '-md', default=2000000, help='Max duration for each epoch in seconds.')
+@click.option('--frequency', '-f', default=10, type=float, help="Control frequency in Hz.")
+@click.option('--command_latency', '-cl', default=0.01, type=float, help="Latency between receiving SapceMouse command to executing on Robot in Sec.")
+@click.option('-nm', '--no_mirror', is_flag=True, default=False)
+@click.option('-sf', '--sim_fov', type=float, default=None)
+@click.option('-ci', '--camera_intrinsics', type=str, default=None)
+@click.option('--mirror_swap', is_flag=True, default=False)
+@click.option('-cc', '--center_crop', is_flag=True, default=False,
+              help='Center-crop a world-square region so the policy input is not '
+                   'anamorphically stretched. Ignored if --sim_fov is set.')
+@click.option('--pixel_aspect', type=float, default=None,
+              help='fx/fy of the capture. Defaults to aspect_ratio read from '
+                   '--camera_intrinsics. Only used with --center_crop.')
+@click.option('--cpu_video', is_flag=True, default=False,
+              help='Record with the CPU h264 encoder instead of hevc_nvenc. Use when '
+                   'nvenc fails to initialise CUDA in the forked recorder process.')
+@click.option('--show_policy_img', is_flag=True, default=False,
+              help='Open a window showing the exact camera tensor fed to the policy, '
+                   'after center crop, resize and gripper mask.')
+@click.option('--dry_run', is_flag=True, default=False,
+              help='Run the full policy loop but never command the robot. Prints what '
+                   'each inference WOULD have sent, so an out-of-distribution policy '
+                   'can be inspected with zero motion.')
+@click.option('--no_gripper_mask', is_flag=True, default=False,
+              help='Skip the canonical gripper mask under --center_crop. That polygon '
+                   'is drawn in 224x224 canonical coords calibrated for the default '
+                   'crop, so a different crop can misalign it.')
+def main(input, output, robot_config,
+    match_dataset, match_episode, match_camera,
+    camera_reorder,
+    vis_camera_idx, init_joints,
+    steps_per_inference, max_duration,
+    frequency, command_latency,
+    no_mirror, sim_fov, camera_intrinsics, mirror_swap,
+    center_crop, pixel_aspect, no_gripper_mask, dry_run, cpu_video,
+    show_policy_img):
+    # Upstream leaves this at 1, which with use_meters=False means the teleop path
+    # would clip width commands to 1 mm -- effectively always shut. Units here are the
+    # driver's millimetres, so this gripper's full travel is 80.
+    max_gripper_width = UMI_GRIPPER_MAX_WIDTH_MM
+    gripper_speed = UMI_GRIPPER_SPEED_MM_S   # mm/s, see constant above
+    t0 = time.time()
+
+    # Resolve everything the user passed before chdir, then run from the upstream
+    # checkout the way robot_launch.sh does (relative paths inside it must resolve).
+    input = str(pathlib.Path(input).expanduser().absolute())
+    output = str(pathlib.Path(output).expanduser().absolute())
+    robot_config = str(pathlib.Path(robot_config).expanduser().absolute())
+    if match_dataset is not None:
+        match_dataset = str(pathlib.Path(match_dataset).expanduser().absolute())
+    if camera_intrinsics is not None:
+        camera_intrinsics = str(pathlib.Path(camera_intrinsics).expanduser().absolute())
+    os.chdir(UMI_ROOT)
+
+    # load robot config file
+    robot_config_data = yaml.safe_load(open(os.path.expanduser(robot_config), 'r'))
+    
+    # load left-right robot relative transform
+    tx_left_right = np.array(robot_config_data['tx_left_right'])
+    tx_robot1_robot0 = tx_left_right
+    
+    robots_config = robot_config_data['robots']
+    grippers_config = robot_config_data['grippers']
+
+    # load checkpoint
+    ckpt_path = input
+    if not ckpt_path.endswith('.ckpt'):
+        ckpt_path = os.path.join(ckpt_path, 'checkpoints', 'latest.ckpt')
+    payload = torch.load(open(ckpt_path, 'rb'), map_location='cpu', pickle_module=dill)
+    cfg = payload['cfg']
+    print("model_name:", cfg.policy.obs_encoder.model_name)
+
+    # This file only handles the gripper_closed flavour of shape_meta. A checkpoint
+    # using the upstream robot0_gripper_width key would silently get the conversion
+    # applied twice, so refuse it here rather than halfway through an episode.
+    obs_keys = set(cfg.task.shape_meta['obs'].keys())
+    assert 'robot0_gripper_closed' in obs_keys, (
+        f'Expected robot0_gripper_closed in shape_meta obs, got {sorted(obs_keys)}. '
+        'If this checkpoint uses robot0_gripper_width, run upstream eval_real.py '
+        'instead - this copy exists only for the gripper_closed conversion.')
+    assert 'robot0_gripper_width' not in obs_keys, (
+        'shape_meta has both gripper_closed and gripper_width; unhandled.')
+    print(f'gripper: closed<->width over 0-{UMI_GRIPPER_MAX_WIDTH_MM:.0f} mm, '
+          f'{"binary" if UMI_GRIPPER_BINARY else "continuous"}, '
+          f'driver={_LocalGripperController.__module__}')
+    print(f'gripper: commands bounded to [{UMI_GRIPPER_CMD_MIN_MM:.1f}, '
+          f'{UMI_GRIPPER_CMD_MAX_MM:.1f}] mm '
+          f'(jaws ~[{max(0.0, UMI_GRIPPER_CMD_MIN_MM - 5):.1f}, '
+          f'{UMI_GRIPPER_CMD_MAX_MM - 5:.1f}] mm after the driver offset)')
+    print("dataset_path:", cfg.task.dataset.dataset_path)
+
+    # setup experiment
+    dt = 1/frequency
+    execute_place = False 
+    
+    obs_res = get_real_obs_resolution(cfg.task.shape_meta)
+    # load fisheye converter
+    fisheye_converter = None
+    if sim_fov is not None:
+        assert camera_intrinsics is not None
+        opencv_intr_dict = parse_fisheye_intrinsics(
+            json.load(open(camera_intrinsics, 'r')))
+        fisheye_converter = FisheyeRectConverter(
+            **opencv_intr_dict,
+            out_size=obs_res,
+            out_fov=sim_fov
+        )
+    elif center_crop:
+        # pixel_aspect is fx/fy. parse_fisheye_intrinsics drops aspect_ratio (it builds
+        # K with one focal length on both axes), so read it from the json directly.
+        aspect = pixel_aspect
+        if aspect is None:
+            assert camera_intrinsics is not None, (
+                '--center_crop needs --pixel_aspect, or --camera_intrinsics to read '
+                'aspect_ratio from')
+            intr_json = json.load(open(camera_intrinsics, 'r'))
+            assert intr_json['intrinsic_type'] == 'FISHEYE', (
+                'aspect_ratio is only stored in FISHEYE intrinsics; pass '
+                '--pixel_aspect explicitly for a PINHOLE calibration')
+            # calibrate_camera.py stores aspect_ratio = fy/fx alongside
+            # focal_length = fx, so invert it to get the fx/fy this needs.
+            aspect_ratio = float(intr_json['intrinsics'].get('aspect_ratio', 1.0))
+            assert aspect_ratio > 0, f'bad aspect_ratio {aspect_ratio}'
+            aspect = 1.0 / aspect_ratio
+        fisheye_converter = CenterCropConverter(
+            out_size=obs_res,
+            pixel_aspect=aspect,
+            mirror=no_mirror,
+            gripper_mask=not no_gripper_mask,
+        )
+        print('center crop:', fisheye_converter)
+
+    if cpu_video:
+        # bimanual_umi_env.py:161 hardcodes VideoRecorder.create_hevc_nvenc. nvenc needs
+        # its own CUDA context inside the forked recorder process, and when that fails
+        # (CUDA_ERROR_NOT_INITIALIZED) the recorder dies, stops draining img_queue, and
+        # UvcCamera then dies with queue.Full -- taking the camera down mid-run. Swapping
+        # the constructor on the class avoids touching the upstream file.
+        from umi.real_world.video_recorder import VideoRecorder as _VR
+
+        def _cpu_h264(cls, fps, input_pix_fmt='bgr24', bit_rate=None, **kwargs):
+            # h264 is quality-driven (crf), so bit_rate is dropped rather than passed on
+            return cls.create_h264(fps=fps, input_pix_fmt=input_pix_fmt, **kwargs)
+
+        _VR.create_hevc_nvenc = classmethod(_cpu_h264)
+        print('video: recording with CPU h264 (nvenc disabled)')
+
+    # Preflight, before anything is powered up or connected. Both of these failed the
+    # hard way on 2026-08-09: a TCP mismatch lunged the arm at startup, and a
+    # checkpoint/code mismatch then crashed the run with the hardware already live.
+    strip_incompatible_cfg_keys(cfg)
+    preflight_check_policy_cfg(cfg)
+    preflight_check_tcp(robots_config)
+
+    print("steps_per_inference:", steps_per_inference)
+    with SharedMemoryManager() as shm_manager:
+        with Spacemouse(shm_manager=shm_manager) as sm, \
+            KeystrokeCounter() as key_counter, \
+            BimanualUmiEnv(
+                output_dir=output,
+                robots_config=robots_config,
+                grippers_config=grippers_config,
+                frequency=frequency,
+                obs_image_resolution=obs_res,
+                obs_float32=True,
+                camera_reorder=[int(x) for x in camera_reorder],
+                init_joints=init_joints,
+                enable_multi_cam_vis=True,
+                # latency
+                camera_obs_latency=0.17,
+                # obs
+                camera_obs_horizon=cfg.task.shape_meta.obs.camera0_rgb.horizon,
+                robot_obs_horizon=cfg.task.shape_meta.obs.robot0_eef_pos.horizon,
+                # upstream reads robot0_gripper_width.horizon; this checkpoint's
+                # shape_meta names the key robot0_gripper_closed instead
+                gripper_obs_horizon=cfg.task.shape_meta.obs.robot0_gripper_closed.horizon,
+                no_mirror=no_mirror,
+                fisheye_converter=fisheye_converter,
+                mirror_swap=mirror_swap,
+                # action
+                max_pos_speed=2.0,
+                max_rot_speed=6.0,
+                shm_manager=shm_manager) as env:
+            cv2.setNumThreads(2)
+            print("Waiting for camera")
+            time.sleep(1.0)
+
+            # load match_dataset
+            episode_first_frame_map = dict()
+            match_replay_buffer = None
+            if match_dataset is not None:
+                match_dir = pathlib.Path(match_dataset)
+                match_zarr_path = match_dir.joinpath('replay_buffer.zarr')
+                match_replay_buffer = ReplayBuffer.create_from_path(str(match_zarr_path), mode='r')
+                match_video_dir = match_dir.joinpath('videos')
+                for vid_dir in match_video_dir.glob("*/"):
+                    episode_idx = int(vid_dir.stem)
+                    match_video_path = vid_dir.joinpath(f'{match_camera}.mp4')
+                    if match_video_path.exists():
+                        img = None
+                        with av.open(str(match_video_path)) as container:
+                            stream = container.streams.video[0]
+                            for frame in container.decode(stream):
+                                img = frame.to_ndarray(format='rgb24')
+                                break
+
+                        episode_first_frame_map[episode_idx] = img
+            print(f"Loaded initial frame for {len(episode_first_frame_map)} episodes")
+
+            # creating model
+            # have to be done after fork to prevent 
+            # duplicating CUDA context with ffmpeg nvenc
+            cls = hydra.utils.get_class(cfg._target_)
+            print('Loading workspace...')
+            workspace = cls(cfg)
+            workspace: BaseWorkspace
+            workspace.load_payload(payload, exclude_keys=None, include_keys=None)
+
+            policy = workspace.model
+            if cfg.training.use_ema:
+                policy = workspace.ema_model
+            policy.num_inference_steps = 16 # DDIM inference iterations
+            obs_pose_rep = cfg.task.pose_repr.obs_pose_repr
+            action_pose_repr = cfg.task.pose_repr.action_pose_repr
+            print('obs_pose_rep', obs_pose_rep)
+            print('action_pose_repr', action_pose_repr)
+
+
+            device = torch.device('cuda')
+            policy.eval().to(device)
+
+            print("Warming up policy inference")
+            obs = env.get_obs()
+            episode_start_pose = list()
+            for robot_id in range(len(robots_config)):
+                pose = np.concatenate([
+                    obs[f'robot{robot_id}_eef_pos'],
+                    obs[f'robot{robot_id}_eef_rot_axis_angle']
+                ], axis=-1)[-1]
+                episode_start_pose.append(pose)
+            with torch.no_grad():
+                policy.reset()
+                add_gripper_closed_obs(obs, len(robots_config))
+                obs_dict_np = get_real_umi_obs_dict(
+                    env_obs=obs, shape_meta=cfg.task.shape_meta,
+                    obs_pose_repr=obs_pose_rep,
+                    tx_robot1_robot0=tx_robot1_robot0,
+                    episode_start_pose=episode_start_pose)
+                obs_dict_np = filter_obs_dict(obs_dict_np, cfg.task.shape_meta)
+                if show_policy_img:
+                    show_policy_input(obs_dict_np)
+                obs_dict = dict_apply(obs_dict_np,
+                    lambda x: torch.from_numpy(x).unsqueeze(0).to(device))
+                result = policy.predict_action(obs_dict)
+                action = result['action_pred'][0].detach().to('cpu').numpy()
+                assert action.shape[-1] == 10 * len(robots_config)
+                action = get_real_umi_action(action, obs, action_pose_repr)
+                assert action.shape[-1] == 7 * len(robots_config)
+                action = convert_action_gripper(action, len(robots_config))
+                del result
+
+            print('Ready!' + dry_run_tag(dry_run))
+            while True:
+                # ========= human control loop ==========
+                print("Human in control!" + dry_run_tag(dry_run))
+                if dry_run:
+                    print("  DRY RUN: pressing C hands over to the policy, which will\n"
+                          "  run inference and print the actions it would send.\n"
+                          "  Nothing is sent to the arm. Teleop below still moves it.")
+                robot_states = env.get_robot_state()
+                target_pose = np.stack([rs['TargetTCPPose'] for rs in robot_states])
+
+                gripper_states = env.get_gripper_state()
+                gripper_target_pos = np.asarray([gs['gripper_position'] for gs in gripper_states])
+                
+                control_robot_idx_list = [0]
+
+                t_start = time.monotonic()
+                iter_idx = 0
+                while True:
+                    # calculate timing
+                    t_cycle_end = t_start + (iter_idx + 1) * dt
+                    t_sample = t_cycle_end - command_latency
+                    t_command_target = t_cycle_end + dt
+
+                    # pump obs
+                    obs = env.get_obs()
+
+                    # visualize
+                    episode_id = env.replay_buffer.n_episodes
+                    vis_img = obs[f'camera{match_camera}_rgb'][-1]
+                    match_episode_id = episode_id
+                    if match_episode is not None:
+                        match_episode_id = match_episode
+                    if match_episode_id in episode_first_frame_map:
+                        match_img = episode_first_frame_map[match_episode_id]
+                        ih, iw, _ = match_img.shape
+                        oh, ow, _ = vis_img.shape
+                        tf = get_image_transform(
+                            input_res=(iw, ih), 
+                            output_res=(ow, oh), 
+                            bgr_to_rgb=False)
+                        match_img = tf(match_img).astype(np.float32) / 255
+                        vis_img = (vis_img + match_img) / 2
+                    obs_left_img = obs['camera0_rgb'][-1]
+                    obs_right_img = obs['camera0_rgb'][-1]
+                    vis_img = np.concatenate([obs_left_img, obs_right_img, vis_img], axis=1)
+                    
+                    text = f'Episode: {episode_id}'
+                    cv2.putText(
+                        vis_img,
+                        text,
+                        (10,20),
+                        fontFace=cv2.FONT_HERSHEY_SIMPLEX,
+                        fontScale=0.5,
+                        lineType=cv2.LINE_AA,
+                        thickness=3,
+                        color=(0,0,0)
+                    )
+                    cv2.putText(
+                        vis_img,
+                        text,
+                        (10,20),
+                        fontFace=cv2.FONT_HERSHEY_SIMPLEX,
+                        fontScale=0.5,
+                        thickness=1,
+                        color=(255,255,255)
+                    )
+                    cv2.imshow('default', vis_img[...,::-1])
+                    _ = cv2.pollKey()
+                    press_events = key_counter.get_press_events()
+                    start_policy = False
+                    for key_stroke in press_events:
+                        if key_stroke == KeyCode(char='q'):
+                            # Exit program
+                            env.end_episode()
+                            exit(0)
+                        elif key_stroke == KeyCode(char='c'):
+                            # Exit human control loop
+                            # hand control over to the policy
+                            if dry_run:
+                                print('DRY RUN: starting policy inference only; '
+                                      'no actions will be sent to the robot.')
+                            start_policy = True
+                        elif key_stroke == KeyCode(char='e'):
+                            # Next episode
+                            if match_episode is not None:
+                                match_episode = min(match_episode + 1, env.replay_buffer.n_episodes-1)
+                        elif key_stroke == KeyCode(char='w'):
+                            # Prev episode
+                            if match_episode is not None:
+                                match_episode = max(match_episode - 1, 0)
+                        elif key_stroke == KeyCode(char='m'):
+                            # move the robot
+                            duration = 3.0
+                            ep = match_replay_buffer.get_episode(match_episode_id)
+
+                            for robot_idx in range(1):
+                                pos = ep[f'robot{robot_idx}_eef_pos'][0]
+                                rot = ep[f'robot{robot_idx}_eef_rot_axis_angle'][0]
+                                grip = ep[f'robot{robot_idx}_gripper_width'][0]
+                                pose = np.concatenate([pos, rot])
+                                env.robots[robot_idx].servoL(pose, duration=duration)
+                                env.grippers[robot_idx].schedule_waypoint(grip, target_time=time.time() + duration)
+                                target_pose[robot_idx] = pose
+                                gripper_target_pos[robot_idx] = grip
+                            time.sleep(duration)
+
+                        elif key_stroke == Key.backspace:
+                            if click.confirm('Are you sure to drop an episode?'):
+                                env.drop_episode()
+                                key_counter.clear()
+                        elif key_stroke == KeyCode(char='a'):
+                            control_robot_idx_list = list(range(target_pose.shape[0]))
+                        elif key_stroke == KeyCode(char='1'):
+                            control_robot_idx_list = [0]
+                        elif key_stroke == KeyCode(char='2'):
+                            control_robot_idx_list = [1]
+                        elif key_stroke == KeyCode(char='h'):
+                            target_pose = np.copy(DEFAULT_HOME_POSE)                
+                        elif key_stroke == KeyCode(char='t'):
+                            print(f"Gripper Pose: {np.asarray([gs['gripper_position'] for gs in env.get_gripper_state()])}")
+                            print(f"Current Pose: {np.stack([rs['TargetTCPPose'] for rs in env.get_robot_state()]).tolist()}")
+                    if start_policy:
+                        break
+
+                    precise_wait(t_sample)
+                    # get teleop command
+                    sm_state = sm.get_motion_state_transformed()
+                    # print(sm_state)
+                    dpos = sm_state[:3] * (0.1 / frequency) # (0.5 / frequency)
+                    drot_xyz = sm_state[3:] * (0 / frequency) # (1.5 / frequency)
+
+                    drot = st.Rotation.from_euler('xyz', drot_xyz)
+                    for robot_idx in control_robot_idx_list:
+                        target_pose[robot_idx, :3] += dpos
+                        target_pose[robot_idx, 3:] = (drot * st.Rotation.from_rotvec(
+                            target_pose[robot_idx, 3:])).as_rotvec()
+
+                    dpos = 0
+                    if sm.is_button_pressed(0):
+                        # close gripper
+                        dpos = -gripper_speed / frequency
+                    if sm.is_button_pressed(1):
+                        dpos = gripper_speed / frequency
+                    for robot_idx in control_robot_idx_list:
+                        gripper_target_pos[robot_idx] = np.clip(gripper_target_pos[robot_idx] + dpos,
+                            UMI_GRIPPER_CMD_MIN_MM, UMI_GRIPPER_CMD_MAX_MM)  # keep teleop off the stops too
+
+                    # solve collision with table
+                    for robot_idx in control_robot_idx_list:
+                        solve_table_collision_mm(
+                            ee_pose=target_pose[robot_idx],
+                            gripper_width_mm=gripper_target_pos[robot_idx],
+                            height_threshold=robots_config[robot_idx]['height_threshold'])                    
+                    # solve collison between two robots
+                    solve_sphere_collision(
+                        ee_poses=target_pose,
+                        robots_config=robots_config
+                    )
+
+                    action = np.zeros((7 * target_pose.shape[0],))
+
+                    for robot_idx in range(target_pose.shape[0]):
+                        action[7 * robot_idx + 0: 7 * robot_idx + 6] = target_pose[robot_idx]
+                        action[7 * robot_idx + 6] = gripper_target_pos[robot_idx]
+
+
+                    # execute teleop command
+                    env.exec_actions(
+                        actions=[action], 
+                        timestamps=[t_command_target-time.monotonic()+time.time()],
+                        compensate_latency=False)
+                    precise_wait(t_cycle_end)
+                    iter_idx += 1
+                
+                # ========== policy control loop ==============
+                try:
+                    # start episode
+                    policy.reset()
+                    start_delay = 1.0
+                    eval_t_start = time.time() + start_delay
+                    t_start = time.monotonic() + start_delay
+                    env.start_episode(eval_t_start)
+
+                    # get current pose
+                    obs = env.get_obs()
+                    episode_start_pose = list()
+                    for robot_id in range(len(robots_config)):
+                        pose = np.concatenate([
+                            obs[f'robot{robot_id}_eef_pos'],
+                            obs[f'robot{robot_id}_eef_rot_axis_angle']
+                        ], axis=-1)[-1]
+                        episode_start_pose.append(pose)
+
+                    # wait for 1/30 sec to get the closest frame actually
+                    # reduces overall latency
+                    frame_latency = 1/60
+                    precise_wait(eval_t_start - frame_latency, time_func=time.time)
+                    print("Started!")
+                    iter_idx = 0
+                    perv_target_pose = None
+                    while True:
+                        # calculate timing
+                        t_cycle_end = t_start + (iter_idx + steps_per_inference) * dt
+
+                        # get obs
+                        obs = env.get_obs()
+                        obs_timestamps = obs['timestamp']
+                        print(f'Obs latency {time.time() - obs_timestamps[-1]}')
+
+                        # run inference
+                        with torch.no_grad():
+                            s = time.time()
+                            add_gripper_closed_obs(obs, len(robots_config))
+                            obs_dict_np = get_real_umi_obs_dict(
+                                env_obs=obs, shape_meta=cfg.task.shape_meta,
+                                obs_pose_repr=obs_pose_rep,
+                                tx_robot1_robot0=tx_robot1_robot0,
+                                episode_start_pose=episode_start_pose)
+                            obs_dict_np = filter_obs_dict(obs_dict_np, cfg.task.shape_meta)
+                            if show_policy_img:
+                                show_policy_input(obs_dict_np)
+                            obs_dict = dict_apply(obs_dict_np,
+                                lambda x: torch.from_numpy(x).unsqueeze(0).to(device))
+                            result = policy.predict_action(obs_dict)
+                            raw_action = result['action_pred'][0].detach().to('cpu').numpy()
+                            action = get_real_umi_action(raw_action, obs, action_pose_repr)
+                            action = convert_action_gripper(action, len(robots_config))
+                            print('Inference latency:', time.time() - s)
+                        
+                        # convert policy action to env actions
+                        this_target_poses = action
+                        assert this_target_poses.shape[1] == len(robots_config) * 7
+                        for target_pose in this_target_poses:
+                            for robot_idx in range(len(robots_config)):
+                                solve_table_collision_mm(
+                                    ee_pose=target_pose[robot_idx * 7: robot_idx * 7 + 6],
+                                    gripper_width_mm=target_pose[robot_idx * 7 + 6],
+                                    height_threshold=robots_config[robot_idx]['height_threshold']
+                                )
+                           
+                            # solve collison between two robots
+                            solve_sphere_collision(
+                                ee_poses=target_pose.reshape([len(robots_config), -1]),
+                                robots_config=robots_config
+                            )
+
+                        # deal with timing
+                        # the same step actions are always the target for
+                        action_timestamps = (np.arange(len(action), dtype=np.float64)
+                            ) * dt + obs_timestamps[-1]
+                        print(dt)
+                        action_exec_latency = 0.01
+                        curr_time = time.time()
+                        is_new = action_timestamps > (curr_time + action_exec_latency)
+                        if np.sum(is_new) == 0:
+                            # exceeded time budget, still do something
+                            this_target_poses = this_target_poses[[-1]]
+                            # schedule on next available step
+                            next_step_idx = int(np.ceil((curr_time - eval_t_start) / dt))
+                            action_timestamp = eval_t_start + (next_step_idx) * dt
+                            print('Over budget', action_timestamp - curr_time)
+                            action_timestamps = np.array([action_timestamp])
+                        else:
+                            this_target_poses = this_target_poses[is_new]
+                            action_timestamps = action_timestamps[is_new]
+
+                        # execute actions
+                        if dry_run:
+                            report_dry_run_actions(this_target_poses, env, robots_config)
+                        else:
+                            env.exec_actions(
+                                actions=this_target_poses,
+                                timestamps=action_timestamps,
+                                compensate_latency=True
+                            )
+                            print(f"Submitted {len(this_target_poses)} steps of actions.")
+
+                        # visualize
+                        episode_id = env.replay_buffer.n_episodes
+                        obs_left_img = obs['camera0_rgb'][-1]
+                        obs_right_img = obs['camera0_rgb'][-1]
+                        vis_img = np.concatenate([obs_left_img, obs_right_img], axis=1)
+                        text = 'Episode: {}, Time: {:.1f}'.format(
+                            episode_id, time.monotonic() - t_start
+                        )
+                        cv2.putText(
+                            vis_img,
+                            text,
+                            (10,20),
+                            fontFace=cv2.FONT_HERSHEY_SIMPLEX,
+                            fontScale=0.5,
+                            thickness=1,
+                            color=(255,255,255)
+                        )
+                        cv2.imshow('default', vis_img[...,::-1])
+
+                        _ = cv2.pollKey()
+                        press_events = key_counter.get_press_events()
+                        stop_episode = False
+                        for key_stroke in press_events:
+                            if key_stroke == KeyCode(char='s'):
+                                # Stop episode
+                                # Hand control back to human
+                                print('Stopped.' + dry_run_tag(dry_run))
+                                stop_episode = True
+
+                        t_since_start = time.time() - eval_t_start
+                        if t_since_start > max_duration:
+                            print("Max Duration reached.")
+                            stop_episode = True
+                        if stop_episode:
+                            env.end_episode()
+                            break
+
+                        # wait for execution
+                        precise_wait(t_cycle_end - frame_latency)
+                        iter_idx += steps_per_inference
+
+                except KeyboardInterrupt:
+                    print("Interrupted!")
+                    # stop robot.
+                    env.end_episode()
+                
+                print("Stopped.")
+
+
+
+# %%
+if __name__ == '__main__':
+    main()
