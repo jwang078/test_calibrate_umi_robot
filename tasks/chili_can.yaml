@@ -1,0 +1,32 @@
+# Task hyperparameters for picking the chili can.
+#
+# All gripper widths are COMMANDED millimetres -- the number you type into
+# `python test_gripper.py -i`, and what --gripper_close_mm / --gripper_open_mm take.
+# gripper_driver.py:73 subtracts its 5 mm offset before moving, so the jaws end up
+# ~5 mm tighter than the number here. Commanding narrower than the object is how grip
+# force is produced: the jaws stall against it rather than reaching the target.
+name: chili_can
+description: Pick the chili can and place it on the plate.
+
+object:
+  diameter_mm: 75          # measured; only ~5 mm under the gripper's full span
+  notes: >
+    Near the mechanical limit. The jaws open to ~75 mm commanded 80, so clearance
+    around the can is marginal -- keep open_mm at the maximum.
+
+gripper:
+  # measured 2026-08-10 with test_gripper.py -i: holds the can without stalling hard
+  close_mm: 63
+  open_mm: 80
+  cmd_min_mm: 8
+  cmd_max_mm: 80           # must be >= open_mm or open_mm gets clipped
+  # policy output -> open/close. 0.5 per Harry's encoder convention (his earlier runs
+  # tried 0.15-0.2; override per-run with UMI_GRIPPER_ACTION_THRESHOLD=... if tuning).
+  action_threshold: 0.5
+  # obs binarization: measured from replay_buffer episodes 5-6 (epoch-100 policy),
+  # width plateaus at 80.2 mm open (closed scalar 0.00) and ~64 mm holding the can
+  # (scalar 0.20). 0.5 made the policy see "open" throughout the grasp -> it dragged
+  # the can and released. 0.10 is the midpoint of the two plateaus.
+  obs_threshold: 0.10
+
+policy: policies/chili_place_plate_umi_binary_100.ckpt
