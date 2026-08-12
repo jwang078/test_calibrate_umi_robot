@@ -167,24 +167,9 @@ DEFAULT_PLACE_POSE2 = np.array([[0.024688686710721216, -0.5158646137714775, 0.18
 # Pose estimation therefore stored T_training = T_robot @ inv(PIPELINE_FROM_UMI).
 # Keep the robot environment in its native TCP frame and convert only at the policy
 # boundary so teleoperation, collision handling, and recorded robot poses are unchanged.
-# UMI_FRAME_FIX=0 disables the conversion entirely, for A/B-ing raw behavior or for
-# using the experimental UMI_TOOL_ROT_DEG knob below. Default 1 = Harry's fix active.
+# UMI_FRAME_FIX=0 disables the conversion entirely, for A/B-ing raw behavior.
+# Default 1 = Harry's fix active.
 UMI_FRAME_FIX = os.environ.get('UMI_FRAME_FIX', '1') != '0'
-
-# Experimental alternative (restored from 1309da7), usable ONLY with UMI_FRAME_FIX=0:
-#   UMI_TOOL_ROT_DEG=<deg>       rotation about tool z
-#   UMI_TOOL_ROT_MODE=full       conjugate obs AND actions (equivalent to Harry's fix
-#                                when deg=-90 -- prefer UMI_FRAME_FIX=1 for that)
-#   UMI_TOOL_ROT_MODE=action     obs stay raw; only the decoded action's relative
-#                                motion is re-mapped (executed = base @ D @ rel @ D^-1)
-UMI_TOOL_ROT_DEG = float(os.environ.get('UMI_TOOL_ROT_DEG', '0'))
-UMI_TOOL_ROT_MODE = os.environ.get('UMI_TOOL_ROT_MODE', 'full')
-assert UMI_TOOL_ROT_MODE in ('full', 'action'), UMI_TOOL_ROT_MODE
-if UMI_FRAME_FIX and UMI_TOOL_ROT_DEG != 0:
-    raise SystemExit(
-        'Both UMI_FRAME_FIX (default on) and UMI_TOOL_ROT_DEG are active -- they '
-        'would double-apply. Run with UMI_FRAME_FIX=0 to use UMI_TOOL_ROT_DEG, or '
-        'unset UMI_TOOL_ROT_DEG.')
 
 PIPELINE_FROM_UMI = np.array([
     [0.0, -1.0, 0.0, 0.0],
@@ -194,20 +179,11 @@ PIPELINE_FROM_UMI = np.array([
 ], dtype=np.float64)
 UMI_FROM_PIPELINE = np.linalg.inv(PIPELINE_FROM_UMI)
 
-_TOOL_ROT_MAT = np.eye(4)
-_TOOL_ROT_MAT[:3, :3] = st.Rotation.from_euler(
-    'z', UMI_TOOL_ROT_DEG, degrees=True).as_matrix()
-_TOOL_ROT_INV = np.linalg.inv(_TOOL_ROT_MAT)
-
 
 def robot_obs_to_training_frame(env_obs, n_robots):
     """Return a shallow copy whose TCP poses use the baked training-mesh frame."""
     result = dict(env_obs)
-    if UMI_FRAME_FIX:
-        right = UMI_FROM_PIPELINE
-    elif UMI_TOOL_ROT_DEG != 0 and UMI_TOOL_ROT_MODE == 'full':
-        right = _TOOL_ROT_MAT
-    else:                       # disabled, or action-mode (obs stay raw)
+    if not UMI_FRAME_FIX:
         return result
     for robot_idx in range(n_robots):
         pos_key = f'robot{robot_idx}_eef_pos'
@@ -215,45 +191,23 @@ def robot_obs_to_training_frame(env_obs, n_robots):
         robot_pose = np.concatenate([
             env_obs[pos_key], env_obs[rot_key]
         ], axis=-1)
-        training_pose = mat_to_pose(pose_to_mat(robot_pose) @ right)
+        training_pose = mat_to_pose(
+            pose_to_mat(robot_pose) @ UMI_FROM_PIPELINE)
         result[pos_key] = training_pose[..., :3]
         result[rot_key] = training_pose[..., 3:]
     return result
 
 
-def training_actions_to_robot_frame(actions, n_robots, env_obs=None):
-    """Convert decoded absolute policy targets back to native UR TCP poses.
-
-    UMI_FRAME_FIX / full-mode knob: right-multiply by the inverse frame matrix.
-    action-mode knob: obs were raw, so re-map the relative motion instead:
-    executed = base @ D @ rel @ D^-1 with rel = base^-1 @ decoded, base from the same
-    obs the decode used.
-    """
+def training_actions_to_robot_frame(actions, n_robots):
+    """Convert decoded absolute policy targets back to native UR TCP poses."""
     result = np.asarray(actions).copy()
-    if UMI_FRAME_FIX:
-        right = PIPELINE_FROM_UMI
-    elif UMI_TOOL_ROT_DEG != 0 and UMI_TOOL_ROT_MODE == 'full':
-        right = _TOOL_ROT_INV
-    elif UMI_TOOL_ROT_DEG != 0 and UMI_TOOL_ROT_MODE == 'action':
-        assert env_obs is not None, 'action-mode conversion needs env_obs'
-        for robot_idx in range(n_robots):
-            base = pose_to_mat(np.concatenate([
-                np.asarray(env_obs[f'robot{robot_idx}_eef_pos'])[-1],
-                np.asarray(env_obs[f'robot{robot_idx}_eef_rot_axis_angle'])[-1]],
-                axis=-1))
-            base_inv = np.linalg.inv(base)
-            pose_slice = slice(7 * robot_idx, 7 * robot_idx + 6)
-            for t in range(result.shape[0]):
-                rel = base_inv @ pose_to_mat(result[t, pose_slice])
-                result[t, pose_slice] = mat_to_pose(
-                    base @ _TOOL_ROT_MAT @ rel @ _TOOL_ROT_INV)
-        return result
-    else:
+    if not UMI_FRAME_FIX:
         return result
     for robot_idx in range(n_robots):
         pose_slice = slice(7 * robot_idx, 7 * robot_idx + 6)
         training_pose_mat = pose_to_mat(result[..., pose_slice])
-        result[..., pose_slice] = mat_to_pose(training_pose_mat @ right)
+        result[..., pose_slice] = mat_to_pose(
+            training_pose_mat @ PIPELINE_FROM_UMI)
     return result
 
 
@@ -1197,10 +1151,6 @@ def main(input, output, robot_config,
         validate_rollout_frame_conversion()
         print('[preflight] UMI policy/robot frame conversion ACTIVE and verified '
               '(disable with UMI_FRAME_FIX=0)')
-    elif UMI_TOOL_ROT_DEG != 0:
-        print(f'[preflight] EXPERIMENTAL tool rotation active: Rz('
-              f'{UMI_TOOL_ROT_DEG:+.0f} deg) mode={UMI_TOOL_ROT_MODE} '
-              '(UMI_FRAME_FIX=0 + UMI_TOOL_ROT_DEG)')
     else:
         print('[preflight] UMI policy/robot frame conversion DISABLED '
               '(UMI_FRAME_FIX=0) -- raw frames, expect the right<->down swap')
@@ -1331,7 +1281,7 @@ def main(input, output, robot_config,
                 assert action.shape[-1] == 10 * len(robots_config)
                 action = get_real_umi_action(action, policy_obs, action_pose_repr)
                 assert action.shape[-1] == 7 * len(robots_config)
-                action = training_actions_to_robot_frame(action, len(robots_config), env_obs=policy_obs)
+                action = training_actions_to_robot_frame(action, len(robots_config))
                 action = convert_action_gripper(action, len(robots_config))
                 del result
 
@@ -1378,7 +1328,6 @@ def main(input, output, robot_config,
                             bgr_to_rgb=False)
                         match_img = tf(match_img).astype(np.float32) / 255
                         vis_img = (vis_img + match_img) / 2
-                    
                     obs_left_img = obs['camera0_rgb'][-1]
                     obs_right_img = obs['camera0_rgb'][-1]
                     vis_img = np.concatenate([obs_left_img, obs_right_img, vis_img], axis=1)
@@ -1585,15 +1534,8 @@ def main(input, output, robot_config,
                             action = get_real_umi_action(
                                 raw_action, policy_obs, action_pose_repr)
                             action = training_actions_to_robot_frame(
-                                action, len(robots_config), env_obs=policy_obs)
+                                action, len(robots_config))
                             action = convert_action_gripper(action, len(robots_config))
-                            print("obs: ", obs_dict['robot0_gripper_closed'])
-                            print("act: ", action[:, -1])
-                            # if obs_dict['robot0_gripper_closed'][:, -1].mean() > 0.5:
-                            #     print("gripper closed")
-                            #     import pdb; pdb.set_trace()
-                            print()
-                            # import pdb; pdb.set_trace()
                             print('Inference latency:', time.time() - s)
                         
                         # convert policy action to env actions
