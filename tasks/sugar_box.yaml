@@ -8,14 +8,20 @@ object:
   notes: Box rather than a cylinder, so grip width depends on which face is presented.
 
 gripper:
-  # measured 2026-08-10 with test_gripper.py -i
-  close_mm: 55
+  # Sugar box
+  # close_mm: 40
+  # Granola box
+  # close_mm: 30
+  # Cream of Wheat box
+  close_mm: 48
+
   open_mm: 80
   cmd_min_mm: 8
   cmd_max_mm: 80
   action_threshold: 0.5
   # see chili_can.yaml: must sit between the open scalar (0.0) and the holding
   # scalar (~1 - grasp_width/80); 0.10 clears both for a ~55-60 mm grasp
-  obs_threshold: 0.10
+  obs_threshold: 0.25
+  # obs_threshold: 0.10
 
-policy: null               # no policy trained for this task yet
+policy: rotate_box_umi_120.ckpt

@@ -19,6 +19,29 @@ sudo chmod 666 /dev/ttyUSB0
 # without commanding the arm. Teleop still moves the robot normally; only the policy's
 # output is withheld. Set DRY_RUN=0 to let the policy actually drive the robot.
 #   DRY_RUN=0 ./robot_launch.sh
+# Task selection first: the task yaml names the checkpoint to use.
+TASK="${TASK:-chili_can}"
+
+# Checkpoint precedence: CKPT env var > `policy:` in tasks/$TASK.yaml > error.
+# Accepts a bare name, policies/<name>, or <name>.ckpt. Output goes to
+# data/eval_<CKPT>, one replay buffer per checkpoint.
+#   CKPT=chili_place_plate_umi_binary_100 ./robot_launch.sh      # one-off override
+if [ -z "$CKPT" ] && [ -f "$HERE/tasks/$TASK.yaml" ]; then
+    CKPT=$(grep -E '^policy:' "$HERE/tasks/$TASK.yaml" | head -1 \
+           | sed 's/^policy:[[:space:]]*//; s/[[:space:]]*#.*$//')
+    [ "$CKPT" = "null" ] && CKPT=""
+fi
+CKPT="${CKPT#policies/}"; CKPT="${CKPT%.ckpt}"
+if [ -z "$CKPT" ]; then
+    echo "No checkpoint: set CKPT=... or put 'policy: <name>' in tasks/$TASK.yaml"
+    exit 1
+fi
+if [ ! -f "$HERE/policies/$CKPT.ckpt" ]; then
+    echo "policies/$CKPT.ckpt not found. Available:"; ls "$HERE/policies/" | sed 's/^/  /'
+    exit 1
+fi
+echo "checkpoint: $CKPT"
+
 DRY_RUN="${DRY_RUN:-1}"
 DRY_RUN_FLAG=()
 if [ "$DRY_RUN" != "0" ]; then
@@ -38,9 +61,7 @@ MASK_DIR="${MASK_DIR:-$HERE/config/masks}"
 #   GRIPPER_CLOSE_MM=78 GRIPPER_OPEN_MM=80 UMI_GRIPPER_CMD_MAX_MM=80 ./robot_launch.sh
 # Binary thresholds are separate env vars read directly by the script:
 #   UMI_GRIPPER_ACTION_THRESHOLD=0.2 ./robot_launch.sh
-# TASK=chili_can (or sugar_box) loads tasks/<name>.yaml for the gripper widths and
-# thresholds measured for that object. GRIPPER_*_MM below still override it.
-TASK="${TASK:-chili_can}"
+# tasks/<TASK>.yaml supplies gripper widths and thresholds; GRIPPER_*_MM override.
 TASK_FLAGS=()
 if [ -n "$TASK" ]; then
     TASK_FLAGS=(--task "$HERE/tasks/$TASK.yaml")
@@ -67,11 +88,19 @@ if [ -n "$GRIPPER_CLOSE_MM" ]; then
     GRIPPER_FLAGS+=(--gripper_close_mm "$GRIPPER_CLOSE_MM")
 fi
 
+# Safety: --clamp_radius=0.70 (or UMI_CLAMP_RADIUS=0.70) caps the commanded FLANGE
+# distance from the robot base in metres, keeping the arm off the full-extension
+# elbow singularity that caused the ep-13/14 runaways in eval_rotate_box_umi_120.
+# The flange, not the TCP, is what runs out of reach: ep 14 flailed with the TCP
+# clamped at 0.68 because tool rotation swung the flange out to 0.78.
+# Passed straight through via "$@" below, like any other eval_real_local.py flag.
+#   DRY_RUN=0 TASK=sugar_box ./robot_launch.sh -f 5 -si 12 --clamp_radius=0.70
+
 # -cc selects the policy's deterministic crop and the custom masks in MASK_DIR.
 "$PY" "$HERE/eval_real_local.py" \
     --robot_config "$HERE/eval_robots_config.yaml" \
-    -i "$HERE/policies/chili_place_plate_umi_binary_30.ckpt" \
-    -o "$HERE/data/eval_chili_place_plate_umi_binary_30" \
+    -i "$HERE/policies/$CKPT.ckpt" \
+    -o "$HERE/data/eval_$CKPT" \
     -cc --mask_dir "$MASK_DIR" \
     "${DRY_RUN_FLAG[@]}" \
     "${TASK_FLAGS[@]}" \

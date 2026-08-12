@@ -167,6 +167,25 @@ DEFAULT_PLACE_POSE2 = np.array([[0.024688686710721216, -0.5158646137714775, 0.18
 # Pose estimation therefore stored T_training = T_robot @ inv(PIPELINE_FROM_UMI).
 # Keep the robot environment in its native TCP frame and convert only at the policy
 # boundary so teleoperation, collision handling, and recorded robot poses are unchanged.
+# UMI_FRAME_FIX=0 disables the conversion entirely, for A/B-ing raw behavior or for
+# using the experimental UMI_TOOL_ROT_DEG knob below. Default 1 = Harry's fix active.
+UMI_FRAME_FIX = os.environ.get('UMI_FRAME_FIX', '1') != '0'
+
+# Experimental alternative (restored from 1309da7), usable ONLY with UMI_FRAME_FIX=0:
+#   UMI_TOOL_ROT_DEG=<deg>       rotation about tool z
+#   UMI_TOOL_ROT_MODE=full       conjugate obs AND actions (equivalent to Harry's fix
+#                                when deg=-90 -- prefer UMI_FRAME_FIX=1 for that)
+#   UMI_TOOL_ROT_MODE=action     obs stay raw; only the decoded action's relative
+#                                motion is re-mapped (executed = base @ D @ rel @ D^-1)
+UMI_TOOL_ROT_DEG = float(os.environ.get('UMI_TOOL_ROT_DEG', '0'))
+UMI_TOOL_ROT_MODE = os.environ.get('UMI_TOOL_ROT_MODE', 'full')
+assert UMI_TOOL_ROT_MODE in ('full', 'action'), UMI_TOOL_ROT_MODE
+if UMI_FRAME_FIX and UMI_TOOL_ROT_DEG != 0:
+    raise SystemExit(
+        'Both UMI_FRAME_FIX (default on) and UMI_TOOL_ROT_DEG are active -- they '
+        'would double-apply. Run with UMI_FRAME_FIX=0 to use UMI_TOOL_ROT_DEG, or '
+        'unset UMI_TOOL_ROT_DEG.')
+
 PIPELINE_FROM_UMI = np.array([
     [0.0, -1.0, 0.0, 0.0],
     [1.0,  0.0, 0.0, 0.0],
@@ -175,31 +194,66 @@ PIPELINE_FROM_UMI = np.array([
 ], dtype=np.float64)
 UMI_FROM_PIPELINE = np.linalg.inv(PIPELINE_FROM_UMI)
 
+_TOOL_ROT_MAT = np.eye(4)
+_TOOL_ROT_MAT[:3, :3] = st.Rotation.from_euler(
+    'z', UMI_TOOL_ROT_DEG, degrees=True).as_matrix()
+_TOOL_ROT_INV = np.linalg.inv(_TOOL_ROT_MAT)
+
 
 def robot_obs_to_training_frame(env_obs, n_robots):
     """Return a shallow copy whose TCP poses use the baked training-mesh frame."""
     result = dict(env_obs)
+    if UMI_FRAME_FIX:
+        right = UMI_FROM_PIPELINE
+    elif UMI_TOOL_ROT_DEG != 0 and UMI_TOOL_ROT_MODE == 'full':
+        right = _TOOL_ROT_MAT
+    else:                       # disabled, or action-mode (obs stay raw)
+        return result
     for robot_idx in range(n_robots):
         pos_key = f'robot{robot_idx}_eef_pos'
         rot_key = f'robot{robot_idx}_eef_rot_axis_angle'
         robot_pose = np.concatenate([
             env_obs[pos_key], env_obs[rot_key]
         ], axis=-1)
-        training_pose = mat_to_pose(
-            pose_to_mat(robot_pose) @ UMI_FROM_PIPELINE)
+        training_pose = mat_to_pose(pose_to_mat(robot_pose) @ right)
         result[pos_key] = training_pose[..., :3]
         result[rot_key] = training_pose[..., 3:]
     return result
 
 
-def training_actions_to_robot_frame(actions, n_robots):
-    """Convert decoded absolute policy targets back to native UR TCP poses."""
+def training_actions_to_robot_frame(actions, n_robots, env_obs=None):
+    """Convert decoded absolute policy targets back to native UR TCP poses.
+
+    UMI_FRAME_FIX / full-mode knob: right-multiply by the inverse frame matrix.
+    action-mode knob: obs were raw, so re-map the relative motion instead:
+    executed = base @ D @ rel @ D^-1 with rel = base^-1 @ decoded, base from the same
+    obs the decode used.
+    """
     result = np.asarray(actions).copy()
+    if UMI_FRAME_FIX:
+        right = PIPELINE_FROM_UMI
+    elif UMI_TOOL_ROT_DEG != 0 and UMI_TOOL_ROT_MODE == 'full':
+        right = _TOOL_ROT_INV
+    elif UMI_TOOL_ROT_DEG != 0 and UMI_TOOL_ROT_MODE == 'action':
+        assert env_obs is not None, 'action-mode conversion needs env_obs'
+        for robot_idx in range(n_robots):
+            base = pose_to_mat(np.concatenate([
+                np.asarray(env_obs[f'robot{robot_idx}_eef_pos'])[-1],
+                np.asarray(env_obs[f'robot{robot_idx}_eef_rot_axis_angle'])[-1]],
+                axis=-1))
+            base_inv = np.linalg.inv(base)
+            pose_slice = slice(7 * robot_idx, 7 * robot_idx + 6)
+            for t in range(result.shape[0]):
+                rel = base_inv @ pose_to_mat(result[t, pose_slice])
+                result[t, pose_slice] = mat_to_pose(
+                    base @ _TOOL_ROT_MAT @ rel @ _TOOL_ROT_INV)
+        return result
+    else:
+        return result
     for robot_idx in range(n_robots):
         pose_slice = slice(7 * robot_idx, 7 * robot_idx + 6)
         training_pose_mat = pose_to_mat(result[..., pose_slice])
-        result[..., pose_slice] = mat_to_pose(
-            training_pose_mat @ PIPELINE_FROM_UMI)
+        result[..., pose_slice] = mat_to_pose(training_pose_mat @ right)
     return result
 
 
@@ -642,15 +696,6 @@ def preflight_check_policy_cfg(cfg):
 _warned_extra_obs = set()
 
 
-# Tool-frame correction now lives in PIPELINE_FROM_UMI / robot_obs_to_training_frame
-# above (Harry's baked-in version -- mathematically the Rz(-90) conjugation). The old
-# UMI_TOOL_ROT_DEG experiment knob is retired; refuse to run if it is still set, so it
-# cannot silently double-apply on top of the baked conversion.
-if os.environ.get('UMI_TOOL_ROT_DEG') not in (None, '', '0'):
-    raise SystemExit(
-        'UMI_TOOL_ROT_DEG is set but this version bakes the frame conversion in '
-        '(PIPELINE_FROM_UMI). Unset it; see git history (1309da7) for the old knob.')
-
 def filter_obs_dict(obs_dict_np, shape_meta):
     """Keep only the obs keys this checkpoint was trained on.
 
@@ -805,6 +850,40 @@ def report_dry_run_actions(this_target_poses, env, robots_config):
                   f'{from_now[i] * 1000:7.1f} mm')
 
 
+def clamp_target_radius(target_poses, max_r, tcp_offsets):
+    """Limit each target's FLANGE distance from the robot base to max_r metres.
+
+    Guards the workspace-boundary (elbow) singularity. The arm chain ends at the
+    flange; the TCP hangs tcp_offset metres past it along tool z, so the flange
+    is what must stay inside reach (UR5e upper arm + forearm is ~0.82 m).
+    Clamping the TCP is NOT enough: eval_rotate_box_umi_120 ep 14 held the TCP
+    at 0.68 m, but the rotate maneuver pitched the tool until the flange swung
+    out to 0.78 m, straightened the elbow, and the onboard IK flipped -- same
+    flail as ep 13, ending only on a joint limit. Across all episodes, commanded
+    flange <= 0.72 m kept |elbow| >= 0.8 rad; >= 0.75 m went straight-armed.
+
+    The commanded position is translated radially so the flange lands on the
+    sphere; orientation is untouched. Applied in the ROBOT base frame after all
+    frame conversions and collision solving, so what is clamped is exactly what
+    would be executed. Returns (possibly modified copy, number of clamped steps).
+    """
+    if max_r is None or not np.isfinite(max_r) or max_r <= 0:
+        return target_poses, 0
+    poses = np.asarray(target_poses).copy()
+    n_clamped = 0
+    for ri, tcp in enumerate(tcp_offsets):
+        sl_p = slice(7 * ri, 7 * ri + 3)
+        sl_r = slice(7 * ri + 3, 7 * ri + 6)
+        for t in range(poses.shape[0]):
+            tool_z = st.Rotation.from_rotvec(poses[t, sl_r]).apply([0.0, 0.0, tcp])
+            flange = poses[t, sl_p] - tool_z
+            r = np.linalg.norm(flange)
+            if r > max_r:
+                poses[t, sl_p] = flange * (max_r / r) + tool_z
+                n_clamped += 1
+    return poses, n_clamped
+
+
 def solve_table_collision_mm(ee_pose, gripper_width_mm, height_threshold):
     """solve_table_collision with the gripper width given in MILLIMETRES.
 
@@ -942,6 +1021,15 @@ def solve_sphere_collision(ee_poses, robots_config):
               default=None,
               help='Enable or disable random crop, ColorJitter, and Gaussian noise at '
                    'inference. CLI overrides INFERENCE_AUGMENTATION; default is on.')
+@click.option('--clamp_radius', type=float,
+              default=lambda: os.environ.get('UMI_CLAMP_RADIUS'),
+              help='Max commanded FLANGE distance from the robot base, metres (the '
+                   'TCP may stick out farther; the flange is what runs out of reach). '
+                   'Targets beyond it are translated radially back to the sphere, '
+                   'keeping the arm off the full-extension (elbow) singularity. CLI '
+                   'overrides the UMI_CLAMP_RADIUS env var; unset = disabled. 0.70 '
+                   'fits the UR5e: recorded episodes stayed well-conditioned up to '
+                   '0.72 and flailed from 0.75.')
 def main(input, output, robot_config,
     match_dataset, match_episode, match_camera,
     camera_reorder,
@@ -951,7 +1039,7 @@ def main(input, output, robot_config,
     no_mirror, sim_fov, camera_intrinsics, mirror_swap,
     center_crop, no_gripper_mask, mask_dir, dry_run, cpu_video,
     show_policy_img, inference_augmentation,
-    gripper_open_mm, gripper_close_mm, task_file):
+    gripper_open_mm, gripper_close_mm, task_file, clamp_radius):
     global UMI_GRIPPER_BINARY, UMI_GRIPPER_OPEN_MM, UMI_GRIPPER_CLOSE_MM
     # Upstream leaves this at 1, which with use_meters=False means the teleop path
     # would clip width commands to 1 mm -- effectively always shut. Units here are the
@@ -981,6 +1069,12 @@ def main(input, output, robot_config,
     
     robots_config = robot_config_data['robots']
     grippers_config = robot_config_data['grippers']
+    for i, rc in enumerate(robots_config):
+        print(f"[config] robot{i}: obs_latency={rc['robot_obs_latency']} "
+              f"action_latency={rc['robot_action_latency']} tcp={rc['tcp_offset']}")
+    for i, gc in enumerate(grippers_config):
+        print(f"[config] gripper{i}: obs_latency={gc['gripper_obs_latency']} "
+              f"action_latency={gc['gripper_action_latency']}")
 
     # load checkpoint
     ckpt_path = input
@@ -1091,13 +1185,31 @@ def main(input, output, robot_config,
               f'(jaws ~{c - UMI_GRIPPER_OFFSET_MM:.1f}) | thresholds obs '
               f'{UMI_GRIPPER_OBS_THRESHOLD} action {UMI_GRIPPER_ACTION_THRESHOLD}')
 
+    if clamp_radius is not None and np.isfinite(clamp_radius) and clamp_radius > 0:
+        print(f'[preflight] radius clamp ACTIVE: commanded FLANGE held within '
+              f'{clamp_radius:g} m of the robot base (--clamp_radius)')
+    else:
+        clamp_radius = None
+
     preflight_check_camera()
     preflight_check_policy_cfg(cfg)
-    validate_rollout_frame_conversion()
-    print('[preflight] UMI policy/robot frame conversion verified')
+    if UMI_FRAME_FIX:
+        validate_rollout_frame_conversion()
+        print('[preflight] UMI policy/robot frame conversion ACTIVE and verified '
+              '(disable with UMI_FRAME_FIX=0)')
+    elif UMI_TOOL_ROT_DEG != 0:
+        print(f'[preflight] EXPERIMENTAL tool rotation active: Rz('
+              f'{UMI_TOOL_ROT_DEG:+.0f} deg) mode={UMI_TOOL_ROT_MODE} '
+              '(UMI_FRAME_FIX=0 + UMI_TOOL_ROT_DEG)')
+    else:
+        print('[preflight] UMI policy/robot frame conversion DISABLED '
+              '(UMI_FRAME_FIX=0) -- raw frames, expect the right<->down swap')
     preflight_check_tcp(robots_config)
 
-    print("steps_per_inference:", steps_per_inference)
+    print(f'[timing] frequency={frequency:g} Hz (action step dt={1/frequency:.3f} s), '
+          f'steps_per_inference={steps_per_inference} '
+          f'-> inference every {steps_per_inference/frequency:.2f} s; '
+          f'obs frame pair spaced {1/frequency:.3f} s apart')
     with SharedMemoryManager() as shm_manager:
         with Spacemouse(shm_manager=shm_manager) as sm, \
             KeystrokeCounter() as key_counter, \
@@ -1219,7 +1331,7 @@ def main(input, output, robot_config,
                 assert action.shape[-1] == 10 * len(robots_config)
                 action = get_real_umi_action(action, policy_obs, action_pose_repr)
                 assert action.shape[-1] == 7 * len(robots_config)
-                action = training_actions_to_robot_frame(action, len(robots_config))
+                action = training_actions_to_robot_frame(action, len(robots_config), env_obs=policy_obs)
                 action = convert_action_gripper(action, len(robots_config))
                 del result
 
@@ -1266,6 +1378,7 @@ def main(input, output, robot_config,
                             bgr_to_rgb=False)
                         match_img = tf(match_img).astype(np.float32) / 255
                         vis_img = (vis_img + match_img) / 2
+                    
                     obs_left_img = obs['camera0_rgb'][-1]
                     obs_right_img = obs['camera0_rgb'][-1]
                     vis_img = np.concatenate([obs_left_img, obs_right_img, vis_img], axis=1)
@@ -1316,7 +1429,13 @@ def main(input, output, robot_config,
                             if match_episode is not None:
                                 match_episode = max(match_episode - 1, 0)
                         elif key_stroke == KeyCode(char='m'):
-                            # move the robot
+                            # move the robot to the match episode's start pose.
+                            # NOTE: the key listener is global (pynput) -- this fires
+                            # even when typing in another window.
+                            if match_replay_buffer is None:
+                                print("'m' pressed but no --match_dataset loaded; "
+                                      'ignoring (would move the robot).')
+                                continue
                             duration = 3.0
                             ep = match_replay_buffer.get_episode(match_episode_id)
 
@@ -1461,15 +1580,20 @@ def main(input, output, robot_config,
                                 show_policy_input(obs_dict_np)
                             obs_dict = dict_apply(obs_dict_np,
                                 lambda x: torch.from_numpy(x).unsqueeze(0).to(device))
-                            print(obs_dict)
-                            print("---"*8 + "\n")
                             result = policy.predict_action(obs_dict)
                             raw_action = result['action_pred'][0].detach().to('cpu').numpy()
                             action = get_real_umi_action(
                                 raw_action, policy_obs, action_pose_repr)
                             action = training_actions_to_robot_frame(
-                                action, len(robots_config))
+                                action, len(robots_config), env_obs=policy_obs)
                             action = convert_action_gripper(action, len(robots_config))
+                            print("obs: ", obs_dict['robot0_gripper_closed'])
+                            print("act: ", action[:, -1])
+                            # if obs_dict['robot0_gripper_closed'][:, -1].mean() > 0.5:
+                            #     print("gripper closed")
+                            #     import pdb; pdb.set_trace()
+                            print()
+                            # import pdb; pdb.set_trace()
                             print('Inference latency:', time.time() - s)
                         
                         # convert policy action to env actions
@@ -1489,11 +1613,17 @@ def main(input, output, robot_config,
                                 robots_config=robots_config
                             )
 
+                        this_target_poses, _n_rad = clamp_target_radius(
+                            this_target_poses, clamp_radius,
+                            [rc['tcp_offset'] for rc in robots_config])
+                        if _n_rad:
+                            print(f'[radius-clamp] {_n_rad}/{len(this_target_poses)} '
+                                  f'steps beyond {clamp_radius:g} m, pulled back')
+
                         # deal with timing
                         # the same step actions are always the target for
                         action_timestamps = (np.arange(len(action), dtype=np.float64)
                             ) * dt + obs_timestamps[-1]
-                        print(dt)
                         action_exec_latency = 0.01
                         curr_time = time.time()
                         is_new = action_timestamps > (curr_time + action_exec_latency)

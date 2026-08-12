@@ -13,7 +13,7 @@
     {
       "robot_type": "ur5e",
       "robot_ip": "192.168.0.11",
-      "robot_obs_latency": 0.0002, "robot_action_latency": 0.1, "tcp_offset": 0.235,
+      "robot_obs_latency": 0.0001, "robot_action_latency": 0.1, "tcp_offset": 0.235,
       # table height for finger-table collision avoidance, -inf to disable
       "height_threshold": -0.01,
       "husky_threshold": 0,
@@ -24,7 +24,7 @@
   "grippers": [
     {
       "gripper_ip": "192.168.0.18",
-      "gripper_port": 1000, "gripper_obs_latency": 0.024, "gripper_action_latency": 0.241
+      "gripper_port": 1000, "gripper_obs_latency": 0.01, "gripper_action_latency": 0.1
     }
   ],
   # unused with a single arm, but BimanualUmiEnv reads it unconditionally
